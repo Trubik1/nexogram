@@ -42,6 +42,21 @@ async fn main() -> Result<()> {
         }
     });
 
+    if let Some(base_url) = cfg.keep_alive_url.clone() {
+        tokio::spawn(async move {
+            let health_url = format!("{}/health", base_url.trim_end_matches('/'));
+            let http = reqwest::Client::new();
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(14 * 60));
+            loop {
+                interval.tick().await;
+                match http.get(&health_url).send().await {
+                    Ok(resp) => tracing::debug!(status = %resp.status(), "Keep-alive ping sent"),
+                    Err(err) => tracing::warn!(?err, "Keep-alive ping failed"),
+                }
+            }
+        });
+    }
+
     let state = AppState {
         db,
         auth_token: cfg.sync_auth_token.clone(),
