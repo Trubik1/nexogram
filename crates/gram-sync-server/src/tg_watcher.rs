@@ -180,92 +180,101 @@ pub async fn run_watcher(
         }
     }
 
-    let session = Session::load_file_or_create(&cfg.tg_session_path)?;
-    let client = Client::connect(Config {
-        session,
-        api_id,
-        api_hash,
-        params: InitParams {
-            catch_up: true,
-            ..Default::default()
-        },
-    })
-    .await?;
-
-    if !client.is_authorized().await? {
-        warn!(
-            session_path = %cfg.tg_session_path,
-            "Telegram session is not authorized yet. Run `gram-sync-server --login` locally first."
-        );
-        return Ok(());
-    }
-
-    let vault_chat = resolve_vault_chat(&client, cfg.vault_channel_id).await;
-    tg_connected.store(true, Ordering::Relaxed);
-    info!(
-        vault_enabled = vault_chat.is_some(),
-        "Connected to Telegram MTProto; watching for edits and deletions 24/7"
-    );
-
     loop {
-        match client.next_update().await {
-            Ok(Update::NewMessage(msg)) => {
-                let chat_id = msg.chat().id();
-                let sender_id = msg.sender().map(|s| s.id()).unwrap_or(0);
-                let vault_ref = maybe_archive_media(
-                    &client,
-                    vault_chat.as_ref(),
-                    &msg,
-                    cfg.vault_archive_all,
-                )
-                .await;
+        let session = Session::load_file_or_create(&cfg.tg_session_path)?;
+        let client = match Client::connect(Config {
+            session,
+            api_id,
+            api_hash: api_hash.clone(),
+            params: InitParams {
+                catch_up: false,
+                ..Default::default()
+            },
+        })
+        .await
+        {
+            Ok(c) => c,
+            Err(err) => {
+                tg_connected.store(false, Ordering::Relaxed);
+                warn!(?err, "Failed to connect to Telegram MTProto; retrying in 3s");
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                continue;
+            }
+        };
 
-                if let Err(err) = db
-                    .cache_message(
-                        chat_id,
-                        msg.id(),
-                        sender_id,
-                        msg.text(),
-                        vault_ref.as_ref(),
-                        msg.date(),
+        if !client.is_authorized().await.unwrap_or(false) {
+            warn!(
+                session_path = %cfg.tg_session_path,
+                "Telegram session is not authorized yet. Run `gram-sync-server --login` locally first."
+            );
+            return Ok(());
+        }
+
+        let vault_chat = resolve_vault_chat(&client, cfg.vault_channel_id).await;
+        tg_connected.store(true, Ordering::Relaxed);
+        info!(
+            vault_enabled = vault_chat.is_some(),
+            "Connected to Telegram MTProto; watching for edits and deletions 24/7"
+        );
+
+        loop {
+            match client.next_update().await {
+                Ok(Update::NewMessage(msg)) => {
+                    let chat_id = msg.chat().id();
+                    let sender_id = msg.sender().map(|s| s.id()).unwrap_or(0);
+                    let vault_ref = maybe_archive_media(
+                        &client,
+                        vault_chat.as_ref(),
+                        &msg,
+                        cfg.vault_archive_all,
                     )
-                    .await
-                {
-                    warn!(?err, "Failed to cache incoming message");
-                }
-            }
-            Ok(Update::MessageEdited(msg)) => {
-                let chat_id = msg.chat().id();
-                match db.record_edit(chat_id, msg.id(), msg.text()).await {
-                    Ok(Some(event)) => {
-                        let _ = tx.send(event);
+                    .await;
+
+                    if let Err(err) = db
+                        .cache_message(
+                            chat_id,
+                            msg.id(),
+                            sender_id,
+                            msg.text(),
+                            vault_ref.as_ref(),
+                            msg.date(),
+                        )
+                        .await
+                    {
+                        warn!(?err, "Failed to cache incoming message");
                     }
-                    Ok(None) => {}
-                    Err(err) => warn!(?err, "Failed to record edited message"),
                 }
-            }
-            Ok(Update::MessageDeleted(deletion)) => {
-                let chat_id = deletion.channel_id();
-                for msg_id in deletion.messages() {
-                    match db.record_delete(chat_id, *msg_id, None).await {
+                Ok(Update::MessageEdited(msg)) => {
+                    let chat_id = msg.chat().id();
+                    match db.record_edit(chat_id, msg.id(), msg.text()).await {
                         Ok(Some(event)) => {
                             let _ = tx.send(event);
                         }
                         Ok(None) => {}
-                        Err(err) => warn!(?err, msg_id, "Failed to record deleted message"),
+                        Err(err) => warn!(?err, "Failed to record edited message"),
                     }
                 }
-            }
-            Ok(_) => {}
-            Err(err) => {
-                tg_connected.store(false, Ordering::Relaxed);
-                warn!(?err, "MTProto update loop error; reconnecting in 5s");
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                if client.is_authorized().await.unwrap_or(false) {
-                    tg_connected.store(true, Ordering::Relaxed);
+                Ok(Update::MessageDeleted(deletion)) => {
+                    let chat_id = deletion.channel_id();
+                    for msg_id in deletion.messages() {
+                        match db.record_delete(chat_id, *msg_id, None).await {
+                            Ok(Some(event)) => {
+                                let _ = tx.send(event);
+                            }
+                            Ok(None) => {}
+                            Err(err) => warn!(?err, msg_id, "Failed to record deleted message"),
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tg_connected.store(false, Ordering::Relaxed);
+                    warn!(?err, "MTProto update loop error; reconnecting in 3s");
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    break;
                 }
             }
+            let _ = client.session().save_to_file(&cfg.tg_session_path);
         }
-        let _ = client.session().save_to_file(&cfg.tg_session_path);
     }
 }

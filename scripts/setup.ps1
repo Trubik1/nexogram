@@ -55,9 +55,14 @@ Write-Host "`nBuilding gram-sync-server (release)..." -ForegroundColor Cyan
 cargo build --release -p gram-sync-server
 
 $Exe = Join-Path $Root "target\release\gram-sync-server.exe"
-if (-not (Test-Path (Join-Path $Root $env:TG_SESSION_PATH))) {
+$SessionFile = Join-Path $Root $env:TG_SESSION_PATH
+if (-not (Test-Path $SessionFile) -or (Get-Item $SessionFile).Length -le 64) {
     Write-Host "`nLogging into Telegram to create watcher session..." -ForegroundColor Yellow
     & $Exe --login
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "`nTelegram login failed! Fix the error above and run setup.bat again." -ForegroundColor Red
+        exit 1
+    }
 }
 
 if (Test-Path (Join-Path $Root $env:TG_SESSION_PATH)) {
