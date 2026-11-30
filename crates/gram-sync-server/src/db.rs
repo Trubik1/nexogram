@@ -1,6 +1,6 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use gram_protocol::{ArchivedMessageEvent, MessageEventKind, VaultMediaRef};
+use gram_protocol::{ArchivedMessageEvent, MessageEventKind, PushEventItem, VaultMediaRef};
 use sqlx::{sqlite::SqlitePoolOptions, Row, SqlitePool};
 
 #[derive(Clone)]
@@ -354,5 +354,66 @@ impl SyncDb {
             .fetch_one(&self.pool)
             .await?;
         Ok(row.get("cnt"))
+    }
+
+    /// Inserts a client-pushed deleted/edited event if not already recorded.
+    pub async fn insert_pushed_event(
+        &self,
+        item: &PushEventItem,
+    ) -> Result<Option<ArchivedMessageEvent>> {
+        let kind_str = match item.kind {
+            MessageEventKind::Deleted => "deleted",
+            MessageEventKind::Edited => "edited",
+        };
+
+        let existing = sqlx::query(
+            r#"
+            SELECT seq FROM archived_events
+            WHERE chat_id = ?1 AND message_id = ?2 AND kind = ?3 AND text = ?4
+            LIMIT 1
+            "#,
+        )
+        .bind(item.chat_id)
+        .bind(item.message_id)
+        .bind(kind_str)
+        .bind(&item.text)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if existing.is_some() {
+            return Ok(None);
+        }
+
+        let observed_at = Utc::now();
+        let res = sqlx::query(
+            r#"
+            INSERT INTO archived_events (
+                chat_id, message_id, sender_id, kind, text, new_text, message_date, observed_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "#,
+        )
+        .bind(item.chat_id)
+        .bind(item.message_id)
+        .bind(item.sender_id)
+        .bind(kind_str)
+        .bind(&item.text)
+        .bind(&item.new_text)
+        .bind(item.message_date.to_rfc3339())
+        .bind(observed_at.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+
+        Ok(Some(ArchivedMessageEvent {
+            seq: res.last_insert_rowid(),
+            chat_id: item.chat_id,
+            message_id: item.message_id,
+            sender_id: item.sender_id,
+            kind: item.kind,
+            text: item.text.clone(),
+            new_text: item.new_text.clone(),
+            vault_media: None,
+            message_date: item.message_date,
+            observed_at,
+        }))
     }
 }
