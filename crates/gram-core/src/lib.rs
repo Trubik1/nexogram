@@ -1,4 +1,4 @@
-use gram_protocol::{HealthResponse, SyncResponse};
+use gram_protocol::{HealthResponse, PushEventsRequest, PushEventsResponse, SyncResponse};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::ptr;
@@ -53,6 +53,21 @@ impl GramSyncClient {
                 .await?
                 .error_for_status()?;
             Ok(resp.json::<SyncResponse>().await?)
+        })
+    }
+
+    pub fn push_events(&self, req: &PushEventsRequest) -> anyhow::Result<PushEventsResponse> {
+        let url = format!("{}/api/v1/push", self.base_url);
+        self.rt.block_on(async {
+            let resp = self
+                .http
+                .post(&url)
+                .bearer_auth(&self.auth_token)
+                .json(req)
+                .send()
+                .await?
+                .error_for_status()?;
+            Ok(resp.json::<PushEventsResponse>().await?)
         })
     }
 }
@@ -131,6 +146,38 @@ pub unsafe extern "C" fn gram_core_pull_sync_json(
     let client = &*client;
     match client
         .pull_sync(since_seq, limit)
+        .and_then(|r| Ok(serde_json::to_string(&r)?))
+    {
+        Ok(json) => to_c_string(json),
+        Err(err) => to_c_string(serde_json::json!({ "error": err.to_string() }).to_string()),
+    }
+}
+
+/// Pushes locally-captured deleted/edited events (`PushEventsRequest` JSON) to the server.
+/// Caller must free the returned string with `gram_core_free_string`.
+///
+/// # Safety
+/// `client` must be a valid pointer and `payload_json` a valid null-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn gram_core_push_events_json(
+    client: *const GramSyncClient,
+    payload_json: *const c_char,
+) -> *mut c_char {
+    if client.is_null() || payload_json.is_null() {
+        return ptr::null_mut();
+    }
+    let client = &*client;
+    let Ok(raw_json) = CStr::from_ptr(payload_json).to_str() else {
+        return to_c_string(r#"{"error":"invalid utf-8"}"#.to_string());
+    };
+    let req: PushEventsRequest = match serde_json::from_str(raw_json) {
+        Ok(r) => r,
+        Err(err) => {
+            return to_c_string(serde_json::json!({ "error": err.to_string() }).to_string())
+        }
+    };
+    match client
+        .push_events(&req)
         .and_then(|r| Ok(serde_json::to_string(&r)?))
     {
         Ok(json) => to_c_string(json),
