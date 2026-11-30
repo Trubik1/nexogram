@@ -69,7 +69,7 @@ jobs:
         run: |
           ./scripts/apply-desktop-overlay.ps1 -DesktopDir "clients/desktop"
           Copy-Item "gram-core-dist/gram_core.dll.lib" "clients/desktop/Telegram/SourceFiles/ayu/features/gram_sync/gram_core.dll.lib"
-          Add-Content "clients/desktop/Telegram/CMakeLists.txt" '`ntarget_link_libraries(Telegram PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/SourceFiles/ayu/features/gram_sync/gram_core.dll.lib)'
+          Add-Content "clients/desktop/Telegram/CMakeLists.txt" "`ntarget_link_libraries(Telegram PRIVATE `${CMAKE_CURRENT_SOURCE_DIR}/SourceFiles/ayu/features/gram_sync/gram_core.dll.lib)"
 
       - name: Prepare tdesktop Windows dependencies (skipped if cached)
         if: steps.libs-cache.outputs.cache-hit != 'true'
