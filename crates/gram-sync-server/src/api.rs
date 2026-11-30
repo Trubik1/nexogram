@@ -6,10 +6,12 @@ use axum::{
     },
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
-use gram_protocol::{ArchivedMessageEvent, HealthResponse, SyncResponse};
+use gram_protocol::{
+    ArchivedMessageEvent, HealthResponse, PushEventsRequest, PushEventsResponse, SyncResponse,
+};
 use serde::Deserialize;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -48,6 +50,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(dashboard_handler))
         .route("/health", get(health_handler))
         .route("/api/v1/sync", get(sync_handler))
+        .route("/api/v1/push", post(push_handler))
         .route("/ws/v1/stream", get(ws_handler))
         .with_state(state)
 }
@@ -100,6 +103,35 @@ async fn sync_handler(
         events,
         next_seq,
         has_more,
+    }))
+}
+
+async fn push_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<PushEventsRequest>,
+) -> Result<Json<PushEventsResponse>, StatusCode> {
+    if !is_authorized(&headers, &state.auth_token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
+    let mut inserted = 0usize;
+    let mut skipped_duplicates = 0usize;
+
+    for item in payload.events.iter().take(200) {
+        match state.db.insert_pushed_event(item).await {
+            Ok(Some(ev)) => {
+                inserted += 1;
+                let _ = state.tx.send(ev);
+            }
+            Ok(None) => skipped_duplicates += 1,
+            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    }
+
+    Ok(Json(PushEventsResponse {
+        inserted,
+        skipped_duplicates,
     }))
 }
 
