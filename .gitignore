@@ -4,6 +4,7 @@
 *.db-shm
 *.db-wal
 .env
+render_env_ready.txt
 clients/desktop/
 clients/desktop/out/
 clients/desktop/build/
