@@ -1,0 +1,9 @@
+/target/
+*.session
+*.db
+*.db-shm
+*.db-wal
+.env
+clients/desktop/
+clients/desktop/out/
+clients/desktop/build/

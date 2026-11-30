@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: gram-sync-server
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: BIND_ADDR
+        value: 0.0.0.0:8080
+      - key: SYNC_AUTH_TOKEN
+        generateValue: true
+      - key: TG_API_ID
+        sync: false
+      - key: TG_API_HASH
+        sync: false
+      - key: VAULT_CHANNEL_ID
+        sync: false
