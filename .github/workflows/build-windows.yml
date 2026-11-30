@@ -35,6 +35,9 @@ jobs:
       SCCACHE_DIR: ${{ github.workspace }}\.sccache
     steps:
       - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
       - uses: actions/download-artifact@v4
         with:
           name: gram-core-win64
@@ -76,14 +79,12 @@ jobs:
         shell: cmd
         run: |
           mkdir clients\Libraries clients\ThirdParty 2>nul
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
           cd clients\desktop
           call Telegram\build\prepare\win.bat
 
       - name: Configure & Build Nexogram.exe (with sccache)
         shell: cmd
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
           cd clients\desktop\Telegram
           call configure.bat x64 -D TDESKTOP_API_ID=2040 -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627 -D CMAKE_C_COMPILER_LAUNCHER=sccache -D CMAKE_CXX_COMPILER_LAUNCHER=sccache
           cmake --build ..\out --config Release --target Telegram -- /m
