@@ -6,5 +6,6 @@
 .env
 render_env_ready.txt
 clients/desktop/
+clients/web/
 clients/desktop/out/
 clients/desktop/build/
