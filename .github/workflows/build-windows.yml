@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-rust-core:
+  build-nexogram-win64:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -14,86 +14,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run Rust workspace tests
         run: cargo test --workspace
-      - name: Build gram-core (MSVC)
-        run: cargo build --release -p gram-core --target x86_64-pc-windows-msvc
-      - name: Stage flat artifact directory
+      - name: Build Nexogram Desktop (Release)
+        run: cargo build --release -p nexogram-desktop --target x86_64-pc-windows-msvc
+      - name: Stage Nexogram.exe
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/gram_core.dll dist/
-          Copy-Item target/x86_64-pc-windows-msvc/release/gram_core.dll.lib dist/
-          Copy-Item crates/gram-core/include/gram_core.h dist/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: gram-core-win64
-          path: dist/
-
-  build-desktop-client:
-    needs: build-rust-core
-    runs-on: windows-latest
-    env:
-      SCCACHE_DIR: ${{ github.workspace }}\.sccache
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-      - uses: actions/download-artifact@v4
-        with:
-          name: gram-core-win64
-          path: gram-core-dist
-
-      - name: Install sccache
-        shell: pwsh
-        run: choco install sccache -y --no-progress
-
-      - name: Restore sccache
-        uses: actions/cache@v4
-        with:
-          path: ${{ github.workspace }}\.sccache
-          key: win64-sccache-${{ github.sha }}
-          restore-keys: |
-            win64-sccache-
-
-      - name: Restore tdesktop Libraries & ThirdParty cache
-        id: libs-cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            clients/Libraries
-            clients/ThirdParty
-          key: win64-tdesktop-libs-v1
-
-      - name: Clone AyuGramDesktop
-        run: git clone --recursive --depth 1 https://github.com/AyuGram/AyuGramDesktop.git clients/desktop
-
-      - name: Apply Nexogram overlay & rebrand
-        shell: pwsh
-        run: |
-          ./scripts/apply-desktop-overlay.ps1 -DesktopDir "clients/desktop"
-          Copy-Item "gram-core-dist/gram_core.dll.lib" "clients/desktop/Telegram/SourceFiles/ayu/features/gram_sync/gram_core.dll.lib"
-          Add-Content "clients/desktop/Telegram/CMakeLists.txt" "`ntarget_link_libraries(Telegram PRIVATE `${CMAKE_CURRENT_SOURCE_DIR}/SourceFiles/ayu/features/gram_sync/gram_core.dll.lib)"
-
-      - name: Prepare tdesktop Windows dependencies (skipped if cached)
-        if: steps.libs-cache.outputs.cache-hit != 'true'
-        shell: cmd
-        run: |
-          mkdir clients\Libraries clients\ThirdParty 2>nul
-          cd clients\desktop
-          call Telegram\build\prepare\win.bat
-
-      - name: Configure & Build Nexogram.exe (with sccache)
-        shell: cmd
-        run: |
-          cd clients\desktop\Telegram
-          call configure.bat x64 -D TDESKTOP_API_ID=2040 -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627 -D CMAKE_C_COMPILER_LAUNCHER=sccache -D CMAKE_CXX_COMPILER_LAUNCHER=sccache
-          cmake --build ..\out --config Release --target Telegram -- /m
-          copy ..\..\gram-core-dist\gram_core.dll ..\out\Release\gram_core.dll
-          sccache --show-stats
-
+          Copy-Item target/x86_64-pc-windows-msvc/release/nexogram-desktop.exe dist/Nexogram.exe
       - uses: actions/upload-artifact@v4
         with:
           name: Nexogram-win64
-          path: |
-            clients/desktop/out/Release/*.exe
-            clients/desktop/out/Release/gram_core.dll
+          path: dist/
