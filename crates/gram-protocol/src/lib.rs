@@ -57,6 +57,31 @@ pub struct SyncResponse {
     pub has_more: bool,
 }
 
+/// Event uploaded from a client (PC/Android) to `POST /api/v1/push` for two-way sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushEventItem {
+    pub chat_id: i64,
+    pub message_id: i32,
+    pub sender_id: i64,
+    pub kind: MessageEventKind,
+    pub text: String,
+    pub new_text: Option<String>,
+    pub message_date: DateTime<Utc>,
+}
+
+/// Request body for `POST /api/v1/push`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushEventsRequest {
+    pub events: Vec<PushEventItem>,
+}
+
+/// Response returned by `POST /api/v1/push`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushEventsResponse {
+    pub inserted: usize,
+    pub skipped_duplicates: usize,
+}
+
 /// Health check payload returned by `GET /health`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthResponse {
