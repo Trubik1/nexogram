@@ -13,5 +13,7 @@ services:
         sync: false
       - key: TG_API_HASH
         sync: false
+      - key: TG_SESSION_B64
+        sync: false
       - key: VAULT_CHANNEL_ID
         sync: false

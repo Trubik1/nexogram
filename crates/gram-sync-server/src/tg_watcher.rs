@@ -6,7 +6,9 @@ use grammers_client::{
     Client, Config, InitParams, SignInError, Update,
 };
 use grammers_session::Session;
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -31,6 +33,16 @@ pub async fn interactive_login(cfg: &ServerConfig) -> Result<()> {
         .tg_api_hash
         .clone()
         .context("TG_API_HASH must be set in environment or .env for --login")?;
+
+    if !Path::new(&cfg.tg_session_path).exists() {
+        if let Some(b64) = &cfg.tg_session_b64 {
+            let bytes = B64
+                .decode(b64.trim())
+                .context("Failed to decode TG_SESSION_B64")?;
+            std::fs::write(&cfg.tg_session_path, bytes)?;
+            info!(path = %cfg.tg_session_path, "Restored Telegram session from TG_SESSION_B64");
+        }
+    }
 
     let session = Session::load_file_or_create(&cfg.tg_session_path)?;
     let client = Client::connect(Config {
@@ -62,6 +74,12 @@ pub async fn interactive_login(cfg: &ServerConfig) -> Result<()> {
 
     client.session().save_to_file(&cfg.tg_session_path)?;
     println!("Successfully authorized! Session saved to '{}'.", cfg.tg_session_path);
+    if let Ok(bytes) = std::fs::read(&cfg.tg_session_path) {
+        let encoded = B64.encode(bytes);
+        println!("\n--- Render / Cloud Env Var (TG_SESSION_B64) ---");
+        println!("{encoded}");
+        println!("-----------------------------------------------\n");
+    }
     Ok(())
 }
 
@@ -151,6 +169,16 @@ pub async fn run_watcher(
         warn!("TG_API_ID / TG_API_HASH not set — running in API-only mode without live MTProto watcher");
         return Ok(());
     };
+
+    if !Path::new(&cfg.tg_session_path).exists() {
+        if let Some(b64) = &cfg.tg_session_b64 {
+            let bytes = B64
+                .decode(b64.trim())
+                .context("Failed to decode TG_SESSION_B64")?;
+            std::fs::write(&cfg.tg_session_path, bytes)?;
+            info!(path = %cfg.tg_session_path, "Restored Telegram session from TG_SESSION_B64");
+        }
+    }
 
     let session = Session::load_file_or_create(&cfg.tg_session_path)?;
     let client = Client::connect(Config {

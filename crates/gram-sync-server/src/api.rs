@@ -5,7 +5,7 @@ use axum::{
         Query, State,
     },
     http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    response::{Html, IntoResponse},
     routing::get,
     Json, Router,
 };
@@ -38,12 +38,22 @@ fn default_limit() -> i64 {
     100
 }
 
+#[derive(Debug, Deserialize)]
+pub struct WsQuery {
+    pub token: Option<String>,
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route("/", get(dashboard_handler))
         .route("/health", get(health_handler))
         .route("/api/v1/sync", get(sync_handler))
         .route("/ws/v1/stream", get(ws_handler))
         .with_state(state)
+}
+
+async fn dashboard_handler() -> Html<&'static str> {
+    Html(DASHBOARD_HTML)
 }
 
 fn is_authorized(headers: &HeaderMap, expected: &str) -> bool {
@@ -96,9 +106,16 @@ async fn sync_handler(
 async fn ws_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, StatusCode> {
-    if !is_authorized(&headers, &state.auth_token) {
+    let query_ok = query
+        .token
+        .as_deref()
+        .map(|t| bool::from(t.as_bytes().ct_eq(state.auth_token.as_bytes())))
+        .unwrap_or(false);
+
+    if !is_authorized(&headers, &state.auth_token) && !query_ok {
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(ws.on_upgrade(move |socket| handle_ws_client(socket, state)))
@@ -115,6 +132,103 @@ async fn handle_ws_client(mut socket: WebSocket, state: AppState) {
         }
     }
 }
+
+const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nexogram Sync Server — Live Monitor</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: system-ui, -apple-system, sans-serif; background: #0f1117; color: #e6edf3; margin: 0; padding: 24px; }
+  .wrap { max-width: 860px; margin: 0 auto; }
+  .card { background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+  input { flex: 1; min-width: 220px; padding: 10px 12px; border-radius: 8px; border: 1px solid #30363d; background: #0d1117; color: #fff; }
+  button { padding: 10px 16px; border-radius: 8px; border: 0; background: #2f81f7; color: #fff; font-weight: 600; cursor: pointer; }
+  .pill { padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #21262d; }
+  .ok { background: #1f6feb33; color: #58a6ff; }
+  .del { color: #ff7b72; font-weight: 700; }
+  .edit { color: #d29922; font-weight: 700; }
+  .ev { border-top: 1px solid #21262d; padding: 12px 0; }
+  .meta { font-size: 12px; color: #8b949e; margin-bottom: 4px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">Nexogram 24/7 Sync Monitor</h2>
+      <div class="row">
+        <span id="tg" class="pill">TG: ...</span>
+        <span id="cnt" class="pill">Archived: 0</span>
+        <span id="ws" class="pill">WS: idle</span>
+      </div>
+    </div>
+    <div class="row" style="margin-top:14px">
+      <input id="tok" type="password" placeholder="Введите SYNC_AUTH_TOKEN">
+      <button onclick="connectAll()">Подключиться</button>
+    </div>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0">Пойманные удалёнки и правки</h3>
+    <div id="feed"><div class="meta">Введите токен и нажмите «Подключиться».</div></div>
+  </div>
+</div>
+<script>
+const tokEl = document.getElementById('tok');
+tokEl.value = localStorage.getItem('nexo_tok') || '';
+let socket = null;
+
+async function refreshHealth() {
+  try {
+    const r = await fetch('/health');
+    const h = await r.json();
+    document.getElementById('tg').textContent = 'TG: ' + (h.tg_connected ? 'ONLINE' : 'OFFLINE');
+    document.getElementById('tg').className = 'pill ' + (h.tg_connected ? 'ok' : '');
+    document.getElementById('cnt').textContent = 'Archived: ' + h.archived_count;
+  } catch {}
+}
+
+function renderEvent(e) {
+  const cls = e.kind === 'deleted' ? 'del' : 'edit';
+  const label = e.kind === 'deleted' ? 'УДАЛЕНО' : 'ИЗМЕНЕНО';
+  const media = e.vault_media ? ` | Vault: ${e.vault_media.media_kind} (#${e.vault_media.vault_message_id})` : '';
+  const diff = e.new_text ? `<div class="meta">Было: ${esc(e.text)}</div><div>Стало: ${esc(e.new_text)}</div>` : `<div>${esc(e.text || '[медиа без текста]')}</div>`;
+  return `<div class="ev"><div class="meta"><span class="${cls}">${label}</span> · chat ${e.chat_id} · msg ${e.message_id}${media} · ${e.observed_at}</div>${diff}</div>`;
+}
+
+function esc(s) { return String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+
+async function connectAll() {
+  const t = tokEl.value.trim();
+  if (!t) return;
+  localStorage.setItem('nexo_tok', t);
+  const res = await fetch('/api/v1/sync?since=0&limit=100', { headers: { Authorization: 'Bearer ' + t } });
+  const feed = document.getElementById('feed');
+  if (!res.ok) { feed.innerHTML = '<div class="del">Ошибка авторизации (' + res.status + ')</div>'; return; }
+  const data = await res.json();
+  feed.innerHTML = data.events.length ? data.events.slice().reverse().map(renderEvent).join('') : '<div class="meta">Пока пусто. Удалите сообщение в Telegram для проверки.</div>';
+
+  if (socket) socket.close();
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  socket = new WebSocket(`${proto}//${location.host}/ws/v1/stream?token=${encodeURIComponent(t)}`);
+  socket.onopen = () => document.getElementById('ws').textContent = 'WS: LIVE';
+  socket.onclose = () => document.getElementById('ws').textContent = 'WS: closed';
+  socket.onmessage = (m) => {
+    const ev = JSON.parse(m.data);
+    feed.insertAdjacentHTML('afterbegin', renderEvent(ev));
+    refreshHealth();
+  };
+}
+
+refreshHealth();
+setInterval(refreshHealth, 15000);
+if (tokEl.value) connectAll();
+</script>
+</body>
+</html>"#;
 
 #[cfg(test)]
 mod tests {
