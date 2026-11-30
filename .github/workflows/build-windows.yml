@@ -8,12 +8,29 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
       - name: Run Rust workspace tests
         run: cargo test --workspace
+      - name: Clone & build official telegram-tt UI
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/Ajaxy/telegram-tt.git clients/web
+          cd clients/web
+          npm install --legacy-peer-deps
+          npm install --no-save --legacy-peer-deps highlight.js "@floating-ui/dom"
+          $env:TELEGRAM_API_ID="2040"
+          $env:TELEGRAM_API_HASH="b18441a1ff607e10a989891a5462e627"
+          $env:APP_NAME="Nexogram"
+          npm run build:production
+      - name: Inject Nexogram Sync bridge
+        shell: pwsh
+        run: ./scripts/inject-web-bridge.ps1
       - name: Build Nexogram Desktop (Release)
         run: cargo build --release -p nexogram-desktop --target x86_64-pc-windows-msvc
       - name: Stage Nexogram.exe
