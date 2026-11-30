@@ -1,0 +1,243 @@
+use crate::{config::ServerConfig, db::SyncDb};
+use anyhow::{Context, Result};
+use gram_protocol::{ArchivedMessageEvent, VaultMediaRef};
+use grammers_client::{
+    types::{Chat, Media, Message},
+    Client, Config, InitParams, SignInError, Update,
+};
+use grammers_session::Session;
+use std::io::{self, BufRead, Write};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use tokio::sync::broadcast;
+use tracing::{info, warn};
+
+fn prompt(label: &str) -> Result<String> {
+    print!("{label}");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
+/// Interactive CLI login to generate `TG_SESSION_PATH` locally before deploying to free hosting.
+pub async fn interactive_login(cfg: &ServerConfig) -> Result<()> {
+    let api_id = cfg
+        .tg_api_id
+        .context("TG_API_ID must be set in environment or .env for --login")?;
+    let api_hash = cfg
+        .tg_api_hash
+        .clone()
+        .context("TG_API_HASH must be set in environment or .env for --login")?;
+
+    let session = Session::load_file_or_create(&cfg.tg_session_path)?;
+    let client = Client::connect(Config {
+        session,
+        api_id,
+        api_hash: api_hash.clone(),
+        params: InitParams::default(),
+    })
+    .await?;
+
+    if client.is_authorized().await? {
+        println!("Session at '{}' is already authorized!", cfg.tg_session_path);
+        return Ok(());
+    }
+
+    let phone = prompt("Enter phone number (e.g. +1234567890): ")?;
+    let token = client.request_login_code(&phone).await?;
+    let code = prompt("Enter Telegram login code: ")?;
+
+    match client.sign_in(&token, &code).await {
+        Ok(_) => {}
+        Err(SignInError::PasswordRequired(pw_token)) => {
+            let hint = pw_token.hint().unwrap_or("none");
+            let password = prompt(&format!("Enter 2FA password (hint: {hint}): "))?;
+            client.check_password(pw_token, password).await?;
+        }
+        Err(err) => return Err(err.into()),
+    }
+
+    client.session().save_to_file(&cfg.tg_session_path)?;
+    println!("Successfully authorized! Session saved to '{}'.", cfg.tg_session_path);
+    Ok(())
+}
+
+fn classify_media(media: &Media) -> (&'static str, Option<String>) {
+    match media {
+        Media::Photo(_) => ("photo", None),
+        Media::Document(doc) => {
+            let name = doc.name();
+            let file_name = if name.is_empty() {
+                None
+            } else {
+                Some(name.to_string())
+            };
+            ("document", file_name)
+        }
+        Media::Sticker(_) => ("sticker", None),
+        _ => ("media", None),
+    }
+}
+
+async fn resolve_vault_chat(client: &Client, vault_channel_id: Option<i64>) -> Option<Chat> {
+    let target_id = vault_channel_id?;
+    let mut dialogs = client.iter_dialogs();
+    while let Ok(Some(dialog)) = dialogs.next().await {
+        if dialog.chat().id() == target_id {
+            return Some(dialog.chat().clone());
+        }
+    }
+    warn!(
+        target_id,
+        "VAULT_CHANNEL_ID not found in dialogs; media archival disabled until channel is accessible"
+    );
+    None
+}
+
+async fn maybe_archive_media(
+    client: &Client,
+    vault_chat: Option<&Chat>,
+    msg: &Message,
+    archive_all: bool,
+) -> Option<VaultMediaRef> {
+    let vault = vault_chat?;
+    let media = msg.media()?;
+    let (media_kind, file_name) = classify_media(&media);
+    if media_kind == "sticker" {
+        return None;
+    }
+
+    let is_dm = matches!(msg.chat(), Chat::User(_));
+    if !archive_all && !is_dm {
+        return None;
+    }
+
+    // Avoid re-archiving messages from the vault channel itself
+    if msg.chat().id() == vault.id() {
+        return None;
+    }
+
+    match client
+        .forward_messages(vault, &[msg.id()], msg.chat())
+        .await
+    {
+        Ok(forwarded) => {
+            let vault_msg_id = forwarded.into_iter().flatten().next()?.id();
+            Some(VaultMediaRef {
+                vault_chat_id: vault.id(),
+                vault_message_id: vault_msg_id,
+                media_kind: media_kind.to_string(),
+                file_name,
+            })
+        }
+        Err(err) => {
+            warn!(?err, msg_id = msg.id(), "Failed to forward media to Vault channel");
+            None
+        }
+    }
+}
+
+/// Runs the 24/7 Telegram MTProto watcher if `TG_API_ID` and `TG_API_HASH` are configured.
+pub async fn run_watcher(
+    cfg: ServerConfig,
+    db: SyncDb,
+    tg_connected: Arc<AtomicBool>,
+    tx: broadcast::Sender<ArchivedMessageEvent>,
+) -> Result<()> {
+    let (Some(api_id), Some(api_hash)) = (cfg.tg_api_id, cfg.tg_api_hash.clone()) else {
+        warn!("TG_API_ID / TG_API_HASH not set — running in API-only mode without live MTProto watcher");
+        return Ok(());
+    };
+
+    let session = Session::load_file_or_create(&cfg.tg_session_path)?;
+    let client = Client::connect(Config {
+        session,
+        api_id,
+        api_hash,
+        params: InitParams {
+            catch_up: true,
+            ..Default::default()
+        },
+    })
+    .await?;
+
+    if !client.is_authorized().await? {
+        warn!(
+            session_path = %cfg.tg_session_path,
+            "Telegram session is not authorized yet. Run `gram-sync-server --login` locally first."
+        );
+        return Ok(());
+    }
+
+    let vault_chat = resolve_vault_chat(&client, cfg.vault_channel_id).await;
+    tg_connected.store(true, Ordering::Relaxed);
+    info!(
+        vault_enabled = vault_chat.is_some(),
+        "Connected to Telegram MTProto; watching for edits and deletions 24/7"
+    );
+
+    loop {
+        match client.next_update().await {
+            Ok(Update::NewMessage(msg)) => {
+                let chat_id = msg.chat().id();
+                let sender_id = msg.sender().map(|s| s.id()).unwrap_or(0);
+                let vault_ref = maybe_archive_media(
+                    &client,
+                    vault_chat.as_ref(),
+                    &msg,
+                    cfg.vault_archive_all,
+                )
+                .await;
+
+                if let Err(err) = db
+                    .cache_message(
+                        chat_id,
+                        msg.id(),
+                        sender_id,
+                        msg.text(),
+                        vault_ref.as_ref(),
+                        msg.date(),
+                    )
+                    .await
+                {
+                    warn!(?err, "Failed to cache incoming message");
+                }
+            }
+            Ok(Update::MessageEdited(msg)) => {
+                let chat_id = msg.chat().id();
+                match db.record_edit(chat_id, msg.id(), msg.text()).await {
+                    Ok(Some(event)) => {
+                        let _ = tx.send(event);
+                    }
+                    Ok(None) => {}
+                    Err(err) => warn!(?err, "Failed to record edited message"),
+                }
+            }
+            Ok(Update::MessageDeleted(deletion)) => {
+                let chat_id = deletion.channel_id();
+                for msg_id in deletion.messages() {
+                    match db.record_delete(chat_id, *msg_id, None).await {
+                        Ok(Some(event)) => {
+                            let _ = tx.send(event);
+                        }
+                        Ok(None) => {}
+                        Err(err) => warn!(?err, msg_id, "Failed to record deleted message"),
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tg_connected.store(false, Ordering::Relaxed);
+                warn!(?err, "MTProto update loop error; reconnecting in 5s");
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                if client.is_authorized().await.unwrap_or(false) {
+                    tg_connected.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        let _ = client.session().save_to_file(&cfg.tg_session_path);
+    }
+}
