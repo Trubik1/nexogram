@@ -4,6 +4,7 @@ members = [
     "crates/gram-protocol",
     "crates/gram-sync-server",
     "crates/gram-core",
+    "crates/nexogram-desktop",
 ]
 
 [workspace.package]
