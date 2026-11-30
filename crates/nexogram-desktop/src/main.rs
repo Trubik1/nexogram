@@ -52,6 +52,7 @@ pub struct AppStatus {
 pub struct SyncOutcome {
     pub ok: bool,
     pub pulled: usize,
+    pub events: Vec<ArchivedMessageEvent>,
     pub error: Option<String>,
 }
 
@@ -444,6 +445,7 @@ async fn sync_now(state: State<'_, SharedState>) -> Result<SyncOutcome, String> 
         return Ok(SyncOutcome {
             ok: false,
             pulled: 0,
+            events: Vec::new(),
             error: Some("Укажите Sync URL и Token".to_string()),
         });
     }
@@ -457,7 +459,8 @@ async fn sync_now(state: State<'_, SharedState>) -> Result<SyncOutcome, String> 
 
     match res {
         Ok(resp) => {
-            let count = resp.events.len();
+            let events = resp.events.clone();
+            let count = events.len();
             let mut guard = state.lock().await;
             for ev in resp.events {
                 merge_archived_event(&mut guard, ev);
@@ -469,12 +472,14 @@ async fn sync_now(state: State<'_, SharedState>) -> Result<SyncOutcome, String> 
             Ok(SyncOutcome {
                 ok: true,
                 pulled: count,
+                events,
                 error: None,
             })
         }
         Err(err) => Ok(SyncOutcome {
             ok: false,
             pulled: 0,
+            events: Vec::new(),
             error: Some(err.to_string()),
         }),
     }
