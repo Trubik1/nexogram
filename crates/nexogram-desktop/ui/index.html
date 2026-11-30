@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Nexogram Desktop</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- Login View -->
+  <div id="login-view" class="center-screen hidden">
+    <div class="auth-card">
+      <div class="logo-badge">N</div>
+      <h1>Nexogram</h1>
+      <p class="muted">Быстрый клиент на Rust + 24/7 синхронизация удалёнок</p>
+
+      <div id="step-phone">
+        <input id="phone-input" type="text" placeholder="+79991234567" />
+        <button class="btn-primary" onclick="requestCode()">Получить код</button>
+      </div>
+
+      <div id="step-code" class="hidden">
+        <input id="code-input" type="text" placeholder="Код из Telegram" />
+        <button class="btn-primary" onclick="submitCode()">Войти</button>
+      </div>
+
+      <div id="step-2fa" class="hidden">
+        <input id="pw-input" type="password" placeholder="Облачный пароль (2FA)" />
+        <button class="btn-primary" onclick="submit2FA()">Подтвердить</button>
+      </div>
+
+      <div id="auth-error" class="error-text"></div>
+    </div>
+  </div>
+
+  <!-- Main App View -->
+  <div id="app-view" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-top">
+        <div class="brand-row">
+          <span class="brand-title">Nexogram</span>
+          <button id="ghost-pill" class="pill" onclick="toggleGhostQuick()">👻 Призрак</button>
+        </div>
+        <div class="search-row">
+          <input id="chat-search" type="text" placeholder="Поиск чатов..." oninput="renderChats()" />
+          <button class="btn-icon" title="Синхронизировать с Render" onclick="runSync(true)">↻</button>
+          <button class="btn-icon" title="Настройки" onclick="openSettings()">⚙</button>
+        </div>
+      </div>
+      <div id="chat-list" class="chat-list"></div>
+    </aside>
+
+    <main class="chat-pane">
+      <div id="chat-empty" class="empty-state">
+        <div class="logo-badge">N</div>
+        <div>Выберите чат слева</div>
+        <div id="sync-banner" class="muted"></div>
+      </div>
+
+      <div id="chat-active" class="chat-active hidden">
+        <header class="chat-header">
+          <div>
+            <div id="active-title" class="chat-title"></div>
+            <div id="active-sub" class="muted small"></div>
+          </div>
+          <button class="btn-secondary" onclick="reloadActiveChat()">Обновить</button>
+        </header>
+
+        <div id="messages" class="messages"></div>
+
+        <footer class="composer">
+          <input id="msg-input" type="text" placeholder="Написать сообщение..." onkeydown="if(event.key==='Enter') sendMsg()" />
+          <button class="btn-primary" onclick="sendMsg()">Отправить</button>
+        </footer>
+      </div>
+    </main>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settings-modal" class="modal hidden">
+    <div class="modal-card">
+      <h2>Настройки Nexogram</h2>
+      <label>Render Sync Server URL</label>
+      <input id="set-url" type="text" placeholder="https://nexogram.onrender.com" />
+      <label>Sync Auth Token</label>
+      <input id="set-token" type="password" placeholder="SYNC_AUTH_TOKEN" />
+      <label class="check-row">
+        <input id="set-ghost" type="checkbox" />
+        <span>Режим призрака (не читать сообщения автоматически)</span>
+      </label>
+      <div class="modal-actions">
+        <button class="btn-secondary" onclick="closeSettings()">Закрыть</button>
+        <button class="btn-primary" onclick="saveSettingsAndSync()">Сохранить и синк</button>
+      </div>
+      <div id="settings-status" class="muted small"></div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
