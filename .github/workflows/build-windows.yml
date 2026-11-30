@@ -16,13 +16,17 @@ jobs:
         run: cargo test --workspace
       - name: Build gram-core (MSVC)
         run: cargo build --release -p gram-core --target x86_64-pc-windows-msvc
+      - name: Stage flat artifact directory
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/gram_core.dll dist/
+          Copy-Item target/x86_64-pc-windows-msvc/release/gram_core.dll.lib dist/
+          Copy-Item crates/gram-core/include/gram_core.h dist/
       - uses: actions/upload-artifact@v4
         with:
           name: gram-core-win64
-          path: |
-            target/x86_64-pc-windows-msvc/release/gram_core.dll
-            target/x86_64-pc-windows-msvc/release/gram_core.dll.lib
-            crates/gram-core/include/gram_core.h
+          path: dist/
 
   build-desktop-client:
     needs: build-rust-core
@@ -65,7 +69,7 @@ jobs:
         run: |
           ./scripts/apply-desktop-overlay.ps1 -DesktopDir "clients/desktop"
           Copy-Item "gram-core-dist/gram_core.dll.lib" "clients/desktop/Telegram/SourceFiles/ayu/features/gram_sync/gram_core.dll.lib"
-          Add-Content "clients/desktop/Telegram/CMakeLists.txt" "`ntarget_link_libraries(Telegram PRIVATE `${CMAKE_CURRENT_SOURCE_DIR}/SourceFiles/ayu/features/gram_sync/gram_core.dll.lib)"
+          Add-Content "clients/desktop/Telegram/CMakeLists.txt" '`ntarget_link_libraries(Telegram PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/SourceFiles/ayu/features/gram_sync/gram_core.dll.lib)'
 
       - name: Prepare tdesktop Windows dependencies (skipped if cached)
         if: steps.libs-cache.outputs.cache-hit != 'true'
@@ -90,5 +94,5 @@ jobs:
         with:
           name: Nexogram-win64
           path: |
-            clients/desktop/out/Release/Nexogram.exe
+            clients/desktop/out/Release/*.exe
             clients/desktop/out/Release/gram_core.dll
