@@ -1,0 +1,62 @@
+name: Build Nexogram Windows
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-rust-core:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+      - name: Build gram-core (MSVC)
+        run: cargo build --release -p gram-core --target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gram-core-win64
+          path: |
+            target/x86_64-pc-windows-msvc/release/gram_core.dll
+            target/x86_64-pc-windows-msvc/release/gram_core.dll.lib
+            crates/gram-core/include/gram_core.h
+
+  build-desktop-client:
+    needs: build-rust-core
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: gram-core-win64
+          path: gram-core-dist
+      - name: Clone AyuGramDesktop
+        run: git clone --recursive --depth 1 https://github.com/AyuGram/AyuGramDesktop.git clients/desktop
+      - name: Apply Nexogram overlay & rebrand
+        shell: pwsh
+        run: |
+          ./scripts/apply-desktop-overlay.ps1 -DesktopDir "clients/desktop"
+          Copy-Item "gram-core-dist/gram_core.dll.lib" "clients/desktop/Telegram/SourceFiles/ayu/features/gram_sync/gram_core.dll.lib"
+          Add-Content "clients/desktop/Telegram/CMakeLists.txt" "`ntarget_link_libraries(Telegram PRIVATE `${CMAKE_CURRENT_SOURCE_DIR}/SourceFiles/ayu/features/gram_sync/gram_core.dll.lib)"
+      - name: Prepare tdesktop Windows dependencies
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          cd clients\desktop
+          call Telegram\build\prepare\win.bat
+      - name: Configure & Build Nexogram.exe
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          cd clients\desktop\Telegram
+          call configure.bat x64 -D TDESKTOP_API_ID=2040 -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627
+          cmake --build ..\out --config Release --target Telegram -- /m
+          copy ..\..\gram-core-dist\gram_core.dll ..\out\Release\gram_core.dll
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nexogram-win64
+          path: |
+            clients/desktop/out/Release/Nexogram.exe
+            clients/desktop/out/Release/gram_core.dll
