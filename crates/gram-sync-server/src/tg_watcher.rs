@@ -217,8 +217,27 @@ pub async fn run_watcher(
             "Connected to Telegram MTProto; watching for edits and deletions 24/7"
         );
 
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
-            match client.next_update().await {
+            let next_upd = tokio::select! {
+                _ = tick.tick() => {
+                    let now_unix = chrono::Utc::now().timestamp();
+                    if let Ok(due) = db.claim_due_online_tasks(now_unix).await {
+                        for task in due {
+                            let c = client.clone();
+                            tokio::spawn(async move {
+                                info!(task_id = task.id, duration_sec = task.duration_sec, label = %task.label, "Executing scheduled online pulse");
+                                let _ = c.invoke(&grammers_tl_types::functions::account::UpdateStatus { offline: false }).await;
+                                tokio::time::sleep(std::time::Duration::from_secs(task.duration_sec.max(3) as u64)).await;
+                                let _ = c.invoke(&grammers_tl_types::functions::account::UpdateStatus { offline: true }).await;
+                            });
+                        }
+                    }
+                    continue;
+                }
+                upd = client.next_update() => upd,
+            };
+            match next_upd {
                 Ok(Update::NewMessage(msg)) => {
                     let chat_id = msg.chat().id();
                     let sender_id = msg.sender().map(|s| s.id()).unwrap_or(0);
