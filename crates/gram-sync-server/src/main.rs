@@ -31,14 +31,16 @@ async fn main() -> Result<()> {
     let db = SyncDb::connect(&cfg.database_url).await?;
     let tg_connected = Arc::new(AtomicBool::new(false));
     let (tx, _) = broadcast::channel(256);
+    let (status_tx, _) = broadcast::channel(256);
 
     let watcher_cfg = cfg.clone();
     let watcher_db = db.clone();
     let watcher_connected = tg_connected.clone();
     let watcher_tx = tx.clone();
+    let watcher_status_tx = status_tx.clone();
     tokio::spawn(async move {
         if let Err(err) =
-            tg_watcher::run_watcher(watcher_cfg, watcher_db, watcher_connected, watcher_tx).await
+            tg_watcher::run_watcher(watcher_cfg, watcher_db, watcher_connected, watcher_tx, watcher_status_tx).await
         {
             tracing::error!(?err, "Telegram watcher exited with error");
         }
@@ -64,6 +66,7 @@ async fn main() -> Result<()> {
         auth_token: cfg.sync_auth_token.clone(),
         tg_connected,
         tx,
+        status_tx,
     };
 
     let app = build_router(state);
