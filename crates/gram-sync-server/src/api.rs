@@ -26,6 +26,7 @@ pub struct AppState {
     pub auth_token: String,
     pub tg_connected: Arc<AtomicBool>,
     pub tx: broadcast::Sender<ArchivedMessageEvent>,
+    pub status_tx: broadcast::Sender<crate::db::UserStatusEvent>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -57,7 +58,14 @@ pub fn build_router(state: AppState) -> Router {
                 .post(create_scheduled_online_handler)
                 .delete(delete_scheduled_online_handler),
         )
+        .route(
+            "/api/v1/online-tracker",
+            get(list_online_tracker_handler)
+                .post(track_user_handler)
+                .delete(untrack_user_handler),
+        )
         .route("/ws/v1/stream", get(ws_handler))
+        .route("/ws/v1/status-stream", get(ws_status_handler))
         .with_state(state)
 }
 
@@ -78,13 +86,18 @@ fn is_authorized(headers: &HeaderMap, expected: &str) -> bool {
     token.as_bytes().ct_eq(expected.as_bytes()).into()
 }
 
-async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
+async fn health_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     let archived_count = state.db.count_archived().await.unwrap_or(0);
+    let auth_ok = is_authorized(&headers, &state.auth_token);
     Json(HealthResponse {
         status: "ok".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         tg_connected: state.tg_connected.load(Ordering::Relaxed),
         archived_count,
+        auth_ok,
     })
 }
 
@@ -204,6 +217,111 @@ async fn delete_scheduled_online_handler(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(serde_json::json!({ "ok": deleted })))
+}
+
+#[derive(Debug, Deserialize)]
+struct TrackerQuery {
+    user_id: Option<i64>,
+    #[serde(default = "default_tracker_limit")]
+    limit: i64,
+}
+
+fn default_tracker_limit() -> i64 {
+    50
+}
+
+#[derive(Debug, Deserialize)]
+struct TrackUserRequest {
+    user_id: i64,
+    #[serde(default)]
+    label: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct UntrackQuery {
+    user_id: i64,
+}
+
+async fn list_online_tracker_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TrackerQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state.auth_token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let tracked = state
+        .db
+        .list_tracked_users()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let events = state
+        .db
+        .list_user_status_events(q.user_id, q.limit)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "tracked": tracked, "events": events })))
+}
+
+async fn track_user_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TrackUserRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state.auth_token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    state
+        .db
+        .add_tracked_user(req.user_id, &req.label)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn untrack_user_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<UntrackQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state.auth_token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let ok = state
+        .db
+        .remove_tracked_user(q.user_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": ok })))
+}
+
+async fn ws_status_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<WsQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<impl IntoResponse, StatusCode> {
+    let header_ok = is_authorized(&headers, &state.auth_token);
+    let query_ok = query
+        .token
+        .as_deref()
+        .map(|t| bool::from(t.as_bytes().ct_eq(state.auth_token.as_bytes())))
+        .unwrap_or(false);
+
+    if !header_ok && !query_ok {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
+    Ok(ws.on_upgrade(move |mut socket: WebSocket| async move {
+        let mut rx = state.status_tx.subscribe();
+        while let Ok(event) = rx.recv().await {
+            if let Ok(json) = serde_json::to_string(&event) {
+                if socket.send(Message::Text(json)).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }))
 }
 
 async fn ws_handler(
@@ -350,11 +468,13 @@ mod tests {
         db.record_delete(Some(100), 1, None).await.unwrap();
 
         let (tx, _) = broadcast::channel(16);
+        let (status_tx, _) = broadcast::channel(16);
         let state = AppState {
             db,
             auth_token: "super-secret".to_string(),
             tg_connected: Arc::new(AtomicBool::new(false)),
             tx,
+            status_tx,
         };
         let app = build_router(state);
 
@@ -383,5 +503,255 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(auth_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn health_validates_auth_token_correctly() {
+        let db = SyncDb::connect("sqlite::memory:").await.unwrap();
+        let (tx, _) = broadcast::channel(16);
+        let (status_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            db,
+            auth_token: "super-secret".to_string(),
+            tg_connected: Arc::new(AtomicBool::new(true)),
+            tx,
+            status_tx,
+        };
+        let app = build_router(state);
+
+        // 1. Missing token -> auth_ok: false
+        let no_tok = app
+            .clone()
+            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(no_tok.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(no_tok.into_body(), usize::MAX).await.unwrap();
+        let h: HealthResponse = serde_json::from_slice(&body).unwrap();
+        assert!(!h.auth_ok);
+        assert!(h.tg_connected);
+
+        // 2. Wrong token -> auth_ok: false
+        let bad_tok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .header("Authorization", "Bearer wrong")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(bad_tok.into_body(), usize::MAX).await.unwrap();
+        let h: HealthResponse = serde_json::from_slice(&body).unwrap();
+        assert!(!h.auth_ok);
+
+        // 3. Valid token -> auth_ok: true
+        let ok_tok = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .header("Authorization", "Bearer super-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(ok_tok.into_body(), usize::MAX).await.unwrap();
+        let h: HealthResponse = serde_json::from_slice(&body).unwrap();
+        assert!(h.auth_ok);
+        assert!(h.tg_connected);
+    }
+
+    #[tokio::test]
+    async fn scheduled_online_lifecycle_create_claim_history_delete() {
+        let db = SyncDb::connect("sqlite::memory:").await.unwrap();
+        let (tx, _) = broadcast::channel(16);
+        let (status_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            db: db.clone(),
+            auth_token: "super-secret".to_string(),
+            tg_connected: Arc::new(AtomicBool::new(true)),
+            tx,
+            status_tx,
+        };
+        let app = build_router(state);
+
+        // 1. Unauthorized POST -> 401
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/schedule-online")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"execute_at_unix":2000000000,"duration_sec":20,"label":"test"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Authorized POST -> creates pending task
+        let create = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/schedule-online")
+                    .header("Authorization", "Bearer super-secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"execute_at_unix":1700000100,"duration_sec":25,"label":"Morning"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create.status(), StatusCode::OK);
+        let create_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(create.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        let task_id = create_body["task"]["id"].as_i64().unwrap();
+        assert_eq!(create_body["task"]["status"], "pending");
+        assert_eq!(create_body["task"]["duration_sec"], 25);
+
+        // 3. Not due yet -> claim returns empty
+        assert!(db.claim_due_online_tasks(1700000099).await.unwrap().is_empty());
+
+        // 4. Due at execute_at_unix -> claim returns 1 task & marks it done
+        let claimed = db.claim_due_online_tasks(1700000100).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, task_id);
+        assert_eq!(claimed[0].status, "done");
+
+        // 5. Second claim does not re-execute the same task
+        assert!(db.claim_due_online_tasks(1700000200).await.unwrap().is_empty());
+
+        // 6. GET /api/v1/schedule-online still returns it in history with status=done
+        let list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/schedule-online")
+                    .header("Authorization", "Bearer super-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list.status(), StatusCode::OK);
+        let list_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(list.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list_body["tasks"][0]["id"], task_id);
+        assert_eq!(list_body["tasks"][0]["status"], "done");
+
+        // 7. DELETE removes the task
+        let del = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/schedule-online?id={task_id}"))
+                    .header("Authorization", "Bearer super-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::OK);
+        let del_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(del.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(del_body["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn online_tracker_records_and_lists_user_status_events() {
+        let db = SyncDb::connect("sqlite::memory:").await.unwrap();
+        let (tx, _) = broadcast::channel(16);
+        let (status_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            db: db.clone(),
+            auth_token: "super-secret".to_string(),
+            tg_connected: Arc::new(AtomicBool::new(true)),
+            tx,
+            status_tx,
+        };
+        let app = build_router(state);
+
+        // 1. Unauthorized GET -> 401
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/online-tracker")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Track user 555
+        let add = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/online-tracker")
+                    .header("Authorization", "Bearer super-secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"user_id":555,"label":"Alice"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(add.status(), StatusCode::OK);
+        assert!(db.is_user_tracked(555).await.unwrap());
+        assert!(!db.is_user_tracked(777).await.unwrap());
+
+        // 3. Record online & offline events
+        db.record_user_status(555, "online", 1700001000).await.unwrap();
+        db.record_user_status(555, "offline", 1700001120).await.unwrap();
+
+        // 4. GET /api/v1/online-tracker?user_id=555 returns tracked + 2 events (newest first)
+        let list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/online-tracker?user_id=555")
+                    .header("Authorization", "Bearer super-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list.status(), StatusCode::OK);
+        let list_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(list.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list_body["tracked"][0]["user_id"], 555);
+        assert_eq!(list_body["events"].as_array().unwrap().len(), 2);
+        assert_eq!(list_body["events"][0]["status"], "offline");
+        assert_eq!(list_body["events"][1]["status"], "online");
+
+        // 5. Untrack user 555
+        let del = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/online-tracker?user_id=555")
+                    .header("Authorization", "Bearer super-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::OK);
+        assert!(!db.is_user_tracked(555).await.unwrap());
     }
 }
