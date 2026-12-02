@@ -5,8 +5,12 @@
 #include "ayu/libs/json.hpp"
 
 #include <ctime>
+#include <fstream>
 #include <iomanip>
+#include <map>
+#include <set>
 #include <sstream>
+#include <tuple>
 
 namespace Ayu::GramSync {
 
@@ -183,6 +187,309 @@ bool SyncBridge::pushDeletedMessage(
     const auto resp = pushEventsJson(payload.dump());
     auto parsed = nlohmann::json::parse(resp, nullptr, false);
     return !parsed.is_discarded() && !parsed.contains("error");
+}
+
+namespace {
+
+MergeStats runExternalMerge(
+    const std::vector<std::string> &paths,
+    long long userId,
+    bool applyChanges,
+    const SyncBridge *bridgeForCloud) {
+    MergeStats stats;
+    stats.filesCount = static_cast<int>(paths.size());
+    if (paths.empty()) {
+        stats.error = "No files selected";
+        return stats;
+    }
+
+    // Deduplication caches across all selected phone DBs + local AyuDatabase
+    std::map<long long, std::set<std::pair<int, std::string>>> deletedCache;
+    std::map<std::pair<long long, int>, std::set<std::pair<int, std::string>>> editedCache;
+    nlohmann::json cloudEvents = nlohmann::json::array();
+
+    for (const auto &path : paths) {
+        char *raw = gram_core_extract_external_events(path.c_str());
+        if (!raw) {
+            stats.error = "Failed to read file: " + path;
+            return stats;
+        }
+        std::string jsonStr(raw);
+        gram_core_free_string(raw);
+
+        auto parsed = nlohmann::json::parse(jsonStr, nullptr, false);
+        if (parsed.is_discarded() || !parsed.value("ok", false)) {
+            stats.error = parsed.is_discarded()
+                ? ("Invalid JSON from gram-core for " + path)
+                : parsed.value("error", std::string("Unknown extraction error"));
+            return stats;
+        }
+
+        if (!parsed.contains("records") || !parsed["records"].is_array()) {
+            continue;
+        }
+
+        for (const auto &rec : parsed["records"]) {
+            ++stats.totalFound;
+            const auto kind = rec.value("kind", std::string("deleted"));
+            const auto dialogId = rec.value("dialog_id", 0LL);
+            const auto peerId = rec.value("peer_id", dialogId);
+            const auto fromId = rec.value("from_id", 0LL);
+            const auto topicId = rec.value("topic_id", 0LL);
+            const auto msgId = rec.value("message_id", 0);
+            const auto date = rec.value("date", 0);
+            const auto editDate = rec.value("edit_date", 0);
+            const auto createDate = rec.value("entity_create_date", 0);
+            const auto text = rec.value("text", std::string{});
+
+            if (kind == "edited") {
+                const auto cacheKey = std::make_pair(dialogId, msgId);
+                auto it = editedCache.find(cacheKey);
+                if (it == editedCache.end()) {
+                    std::set<std::pair<int, std::string>> existingSet;
+                    const auto existing = AyuDatabase::getEditedMessages(userId, dialogId, msgId, 0, 0, 500);
+                    for (const auto &e : existing) {
+                        existingSet.emplace(e.editDate, e.text);
+                    }
+                    it = editedCache.emplace(cacheKey, std::move(existingSet)).first;
+                }
+                const auto revKey = std::make_pair(editDate, text);
+                if (it->second.count(revKey) > 0) {
+                    ++stats.skippedDuplicates;
+                    continue;
+                }
+                it->second.insert(revKey);
+                ++stats.newEdited;
+
+                if (applyChanges) {
+                    EditedMessage msg;
+                    msg.userId = userId;
+                    msg.dialogId = dialogId;
+                    msg.peerId = peerId;
+                    msg.fromId = fromId;
+                    msg.topicId = topicId;
+                    msg.messageId = msgId;
+                    msg.date = date;
+                    msg.editDate = editDate;
+                    msg.entityCreateDate = createDate > 0 ? createDate : static_cast<int>(std::time(nullptr));
+                    msg.text = text;
+                    AyuDatabase::addEditedMessage(msg);
+
+                    if (bridgeForCloud && bridgeForCloud->isValid()) {
+                        cloudEvents.push_back({
+                            {"chat_id", dialogId},
+                            {"message_id", msgId},
+                            {"sender_id", fromId},
+                            {"kind", "edited"},
+                            {"text", text},
+                            {"new_text", nullptr},
+                            {"message_date", unixToIso(date)},
+                        });
+                    }
+                }
+            } else {
+                auto it = deletedCache.find(dialogId);
+                if (it == deletedCache.end()) {
+                    std::set<std::pair<int, std::string>> existingSet;
+                    const auto existing = AyuDatabase::getDeletedMessages(userId, dialogId, 0, 0, 0, 5000);
+                    for (const auto &d : existing) {
+                        existingSet.emplace(d.messageId, d.text);
+                    }
+                    it = deletedCache.emplace(dialogId, std::move(existingSet)).first;
+                }
+                const auto delKey = std::make_pair(msgId, text);
+                if (it->second.count(delKey) > 0) {
+                    ++stats.skippedDuplicates;
+                    continue;
+                }
+                it->second.insert(delKey);
+                ++stats.newDeleted;
+
+                if (applyChanges) {
+                    DeletedMessage msg;
+                    msg.userId = userId;
+                    msg.dialogId = dialogId;
+                    msg.peerId = peerId;
+                    msg.fromId = fromId;
+                    msg.topicId = topicId;
+                    msg.messageId = msgId;
+                    msg.date = date;
+                    msg.editDate = editDate;
+                    msg.entityCreateDate = createDate > 0 ? createDate : static_cast<int>(std::time(nullptr));
+                    msg.text = text;
+                    AyuDatabase::addDeletedMessage(msg);
+
+                    if (bridgeForCloud && bridgeForCloud->isValid()) {
+                        cloudEvents.push_back({
+                            {"chat_id", dialogId},
+                            {"message_id", msgId},
+                            {"sender_id", fromId},
+                            {"kind", "deleted"},
+                            {"text", text},
+                            {"new_text", nullptr},
+                            {"message_date", unixToIso(date)},
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if (applyChanges && bridgeForCloud && bridgeForCloud->isValid() && !cloudEvents.empty()) {
+        // Push in batches of 100
+        for (size_t i = 0; i < cloudEvents.size(); i += 100) {
+            nlohmann::json batch = nlohmann::json::array();
+            const size_t end = std::min(cloudEvents.size(), i + 100);
+            for (size_t j = i; j < end; ++j) {
+                batch.push_back(cloudEvents[j]);
+            }
+            nlohmann::json payload = { {"events", batch} };
+            const auto resp = bridgeForCloud->pushEventsJson(payload.dump());
+            auto parsed = nlohmann::json::parse(resp, nullptr, false);
+            if (!parsed.is_discarded() && !parsed.contains("error")) {
+                stats.pushedToCloud += static_cast<int>(batch.size());
+            }
+        }
+    }
+
+    stats.ok = true;
+    return stats;
+}
+
+} // namespace
+
+MergeStats SyncBridge::previewExternalDatabases(
+    const std::vector<std::string> &paths,
+    long long userId) {
+    return runExternalMerge(paths, userId, false, nullptr);
+}
+
+MergeStats SyncBridge::mergeExternalDatabases(
+    const std::vector<std::string> &paths,
+    long long userId,
+    bool pushToCloud) const {
+    return runExternalMerge(paths, userId, true, pushToCloud ? this : nullptr);
+}
+
+bool SyncBridge::scheduleOnline(
+    int64_t executeAtUnix,
+    int64_t durationSec,
+    const std::string &label,
+    std::string *outError) const {
+    if (!_client) {
+        if (outError) *outError = "client not initialized";
+        return false;
+    }
+    char *raw = gram_core_schedule_online_json(_client, executeAtUnix, durationSec, label.c_str());
+    if (!raw) {
+        if (outError) *outError = "null response";
+        return false;
+    }
+    std::string str(raw);
+    gram_core_free_string(raw);
+    auto parsed = nlohmann::json::parse(str, nullptr, false);
+    if (parsed.is_discarded() || !parsed.value("ok", false)) {
+        if (outError) {
+            *outError = parsed.is_discarded() ? "invalid json" : parsed.value("error", std::string("failed"));
+        }
+        return false;
+    }
+    return true;
+}
+
+std::string SyncBridge::listScheduledOnlineJson() const {
+    if (!_client) {
+        return R"({"error":"client not initialized"})";
+    }
+    char *raw = gram_core_list_scheduled_online_json(_client);
+    if (!raw) {
+        return R"({"error":"null response"})";
+    }
+    std::string str(raw);
+    gram_core_free_string(raw);
+    return str;
+}
+
+bool SyncBridge::deleteScheduledOnline(int64_t id) const {
+    if (!_client) {
+        return false;
+    }
+    char *raw = gram_core_delete_scheduled_online_json(_client, id);
+    if (!raw) {
+        return false;
+    }
+    std::string str(raw);
+    gram_core_free_string(raw);
+    auto parsed = nlohmann::json::parse(str, nullptr, false);
+    return !parsed.is_discarded() && parsed.value("ok", false);
+}
+
+bool SyncBridge::exportLocalDatabaseToJson(
+    const std::string &outPath,
+    long long userId,
+    int *outCount,
+    std::string *outError) {
+    try {
+        const auto deleted = AyuDatabase::getDeletedMessages(userId, 0, 0, 0, 0, 50000);
+        nlohmann::json delArr = nlohmann::json::array();
+        for (const auto &d : deleted) {
+            delArr.push_back({
+                {"dialogId", d.dialogId},
+                {"peerId", d.peerId},
+                {"fromId", d.fromId},
+                {"topicId", d.topicId},
+                {"messageId", d.messageId},
+                {"date", d.date},
+                {"editDate", d.editDate},
+                {"entityCreateDate", d.entityCreateDate},
+                {"text", d.text},
+            });
+        }
+        nlohmann::json root = {
+            {"version", 1},
+            {"exported_at", unixToIso(static_cast<int>(std::time(nullptr)))},
+            {"deleted", delArr},
+            {"edited", nlohmann::json::array()},
+        };
+        std::ofstream ofs(outPath, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            if (outError) *outError = "Cannot open file for writing";
+            return false;
+        }
+        ofs << root.dump(2);
+        if (outCount) *outCount = static_cast<int>(delArr.size());
+        return true;
+    } catch (const std::exception &ex) {
+        if (outError) *outError = ex.what();
+        return false;
+    }
+}
+
+bool SyncBridge::trackUser(int64_t userId, const std::string &label) const {
+    if (!_client) return false;
+    char *raw = gram_core_track_user_json(_client, userId, label.c_str());
+    if (!raw) return false;
+    const auto parsed = nlohmann::json::parse(raw, nullptr, false);
+    gram_core_free_string(raw);
+    return !parsed.is_discarded() && parsed.value("ok", false);
+}
+
+bool SyncBridge::untrackUser(int64_t userId) const {
+    if (!_client) return false;
+    char *raw = gram_core_untrack_user_json(_client, userId);
+    if (!raw) return false;
+    const auto parsed = nlohmann::json::parse(raw, nullptr, false);
+    gram_core_free_string(raw);
+    return !parsed.is_discarded() && parsed.value("ok", false);
+}
+
+std::string SyncBridge::listOnlineTrackerJson(int64_t userId) const {
+    if (!_client) return R"({"error":"client not initialized"})";
+    char *raw = gram_core_list_online_tracker_json(_client, userId);
+    if (!raw) return R"({"error":"null response"})";
+    std::string out(raw);
+    gram_core_free_string(raw);
+    return out;
 }
 
 } // namespace Ayu::GramSync

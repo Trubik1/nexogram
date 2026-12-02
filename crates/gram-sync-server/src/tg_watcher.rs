@@ -164,6 +164,7 @@ pub async fn run_watcher(
     db: SyncDb,
     tg_connected: Arc<AtomicBool>,
     tx: broadcast::Sender<ArchivedMessageEvent>,
+    status_tx: broadcast::Sender<crate::db::UserStatusEvent>,
 ) -> Result<()> {
     let (Some(api_id), Some(api_hash)) = (cfg.tg_api_id, cfg.tg_api_hash.clone()) else {
         warn!("TG_API_ID / TG_API_HASH not set — running in API-only mode without live MTProto watcher");
@@ -217,26 +218,39 @@ pub async fn run_watcher(
             "Connected to Telegram MTProto; watching for edits and deletions 24/7"
         );
 
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
-        loop {
-            let next_upd = tokio::select! {
-                _ = tick.tick() => {
-                    let now_unix = chrono::Utc::now().timestamp();
-                    if let Ok(due) = db.claim_due_online_tasks(now_unix).await {
-                        for task in due {
-                            let c = client.clone();
-                            tokio::spawn(async move {
-                                info!(task_id = task.id, duration_sec = task.duration_sec, label = %task.label, "Executing scheduled online pulse");
-                                let _ = c.invoke(&grammers_tl_types::functions::account::UpdateStatus { offline: false }).await;
-                                tokio::time::sleep(std::time::Duration::from_secs(task.duration_sec.max(3) as u64)).await;
-                                let _ = c.invoke(&grammers_tl_types::functions::account::UpdateStatus { offline: true }).await;
-                            });
-                        }
+        let sched_client = client.clone();
+        let sched_db = db.clone();
+        let sched_handle = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                let now_unix = chrono::Utc::now().timestamp();
+                if let Ok(due) = sched_db.claim_due_online_tasks(now_unix).await {
+                    for task in due {
+                        let c = sched_client.clone();
+                        tokio::spawn(async move {
+                            let total_sec = task.duration_sec.max(3) as u64;
+                            info!(task_id = task.id, duration_sec = total_sec, label = %task.label, "Executing scheduled online pulse");
+                            let mut elapsed = 0u64;
+                            while elapsed < total_sec {
+                                if let Err(err) = c.invoke(&grammers_tl_types::functions::account::UpdateStatus { offline: false }).await {
+                                    warn!(?err, task_id = task.id, "UpdateStatus(offline=false) failed");
+                                }
+                                let step = (total_sec - elapsed).min(4);
+                                tokio::time::sleep(std::time::Duration::from_secs(step)).await;
+                                elapsed += step;
+                            }
+                            if let Err(err) = c.invoke(&grammers_tl_types::functions::account::UpdateStatus { offline: true }).await {
+                                warn!(?err, task_id = task.id, "UpdateStatus(offline=true) failed");
+                            }
+                        });
                     }
-                    continue;
                 }
-                upd = client.next_update() => upd,
-            };
+            }
+        });
+
+        loop {
+            let next_upd = client.next_update().await;
             match next_upd {
                 Ok(Update::NewMessage(msg)) => {
                     let chat_id = msg.chat().id();
@@ -285,8 +299,27 @@ pub async fn run_watcher(
                         }
                     }
                 }
+                Ok(Update::Raw(grammers_tl_types::enums::Update::UserStatus(u))) => {
+                    if db.is_user_tracked(u.user_id).await.unwrap_or(false) {
+                        let status_str = match u.status {
+                            grammers_tl_types::enums::UserStatus::Online(_) => "online",
+                            grammers_tl_types::enums::UserStatus::Offline(_) => "offline",
+                            grammers_tl_types::enums::UserStatus::Recently(_) => "recently",
+                            grammers_tl_types::enums::UserStatus::LastWeek(_) => "last_week",
+                            grammers_tl_types::enums::UserStatus::LastMonth(_) => "last_month",
+                            grammers_tl_types::enums::UserStatus::Empty => "empty",
+                        };
+                        if let Ok(ev) = db
+                            .record_user_status(u.user_id, status_str, chrono::Utc::now().timestamp())
+                            .await
+                        {
+                            let _ = status_tx.send(ev);
+                        }
+                    }
+                }
                 Ok(_) => {}
                 Err(err) => {
+                    sched_handle.abort();
                     tg_connected.store(false, Ordering::Relaxed);
                     warn!(?err, "MTProto update loop error; reconnecting in 3s");
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;

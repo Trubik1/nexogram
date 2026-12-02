@@ -1,0 +1,1669 @@
+/*
+This file is part of Telegram Desktop,
+the official desktop application for the Telegram messaging service.
+
+For license and copyright information please follow this link:
+https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+*/
+#include "window/window_main_menu.h"
+
+#include "apiwrap.h"
+#include "base/event_filter.h"
+#include "base/qt_signal_producer.h"
+#include "boxes/about_box.h"
+#include "core/update_channel.h"
+#include "boxes/peer_list_controllers.h"
+#include "boxes/premium_preview_box.h"
+#include "calls/group/calls_group_common.h"
+#include "calls/calls_box_controller.h"
+#include "calls/calls_instance.h"
+#include "core/application.h"
+#include "core/click_handler_types.h"
+#include "data/data_changes.h"
+#include "data/data_document_media.h"
+#include "data/data_folder.h"
+#include "data/data_group_call.h"
+#include "data/data_session.h"
+#include "data/data_stories.h"
+#include "data/data_user.h"
+#include "info/info_memento.h"
+#include "info/profile/info_profile_badge.h"
+#include "settings/settings_common.h"
+#include "info/profile/info_profile_emoji_status_panel.h"
+#include "info/profile/info_profile_icon.h"
+#include "info/stories/info_stories_widget.h"
+#include "lang/lang_keys.h"
+#include "main/main_account.h"
+#include "main/main_domain.h"
+#include "main/main_session.h"
+#include "main/main_session_settings.h"
+#include "mtproto/mtproto_config.h"
+#include "settings/sections/settings_advanced.h"
+#include "settings/sections/settings_calls.h"
+#include "settings/sections/settings_information.h"
+#include "storage/localstorage.h"
+#include "storage/storage_account.h"
+#include "support/support_templates.h"
+#include "tde2e/tde2e_api.h"
+#include "tde2e/tde2e_integration.h"
+#include "ui/boxes/calendar_box.h"
+#include "ui/boxes/confirm_box.h"
+#include "ui/widgets/buttons.h"
+#include <QtCore/QFile>
+#include <QtCore/QLocale>
+#include <QtGui/QWheelEvent>
+#include "ui/chat/chat_theme.h"
+#include "ui/controls/swipe_handler.h"
+#include "ui/controls/userpic_button.h"
+#include "ui/effects/snowflakes.h"
+#include "ui/effects/toggle_arrow.h"
+#include "ui/painter.h"
+#include "ui/text/text_options.h"
+#include "ui/text/text_utilities.h"
+#include "ui/ui_utility.h"
+#include "ui/unread_badge_paint.h"
+#include "ui/vertical_list.h"
+#include "ui/widgets/menu/menu_add_action_callback_factory.h"
+#include "ui/widgets/popup_menu.h"
+#include "ui/widgets/scroll_area.h"
+#include "ui/widgets/shadow.h"
+#include "ui/wrap/slide_wrap.h"
+#include "window/themes/window_theme.h"
+#include "window/window_controller.h"
+#include "window/window_main_menu_helpers.h"
+#include "window/window_peer_menu.h"
+#include "window/window_session_controller.h"
+#include "styles/style_chat.h" // popupMenuExpandedSeparator
+#include "styles/style_menu_icons.h"
+#include "styles/style_settings.h"
+#include "styles/style_window.h"
+#include "styles/style_window_main_menu.h"
+
+#include <QtGui/QWindow>
+#include <QtGui/QScreen>
+
+#include <QtGui/QGuiApplication>
+#include <QtGui/QClipboard>
+
+// AyuGram includes
+#include "ayu/ayu_settings.h"
+#include "ayu/features/gram_sync/gram_sync_bridge.h"
+#include "ayu/libs/json.hpp"
+#include "ayu/utils/telegram_helpers.h"
+#include "boxes/abstract_box.h"
+#include "styles/style_ayu_icons.h"
+#include "lang_auto.h"
+#include "ayu/ui/settings/settings_general.h"
+#include "ayu/ui/settings/settings_main.h"
+#include "styles/style_info.h"
+#include "styles/style_settings.h"
+#include "ui/toast/toast.h"
+#include "ui/widgets/fields/input_field.h"
+#include <QDateTime>
+
+
+namespace Window {
+namespace {
+
+constexpr auto kPlayStatusLimit = 12;
+
+[[nodiscard]] bool CanCheckSpecialEvent() {
+	static const auto result = [] {
+		const auto now = QDate::currentDate();
+		return (now.month() == 12) || (now.month() == 1 && now.day() == 1);
+	}();
+	return result;
+}
+
+[[nodiscard]] bool CheckSpecialEvent() {
+	const auto now = QDate::currentDate();
+	return (now.month() == 12 && now.day() >= 24)
+		|| (now.month() == 1 && now.day() == 1);
+}
+
+[[nodiscard]] rpl::producer<TextWithEntities> SetStatusLabel(
+		not_null<Main::Session*> session) {
+	return rpl::single(tr::link(QString("Настройки Nexogram")));
+}
+
+} // namespace
+
+class MainMenu::ToggleAccountsButton final : public Ui::AbstractButton {
+public:
+	ToggleAccountsButton(QWidget *parent, not_null<Main::Account*> current);
+
+	[[nodiscard]] int rightSkip() const {
+		return _rightSkip.current();
+	}
+	[[nodiscard]] rpl::producer<int> rightSkipValue() const {
+		return _rightSkip.value();
+	}
+
+private:
+	void paintEvent(QPaintEvent *e) override;
+	void paintUnreadBadge(Painter &p);
+
+	void validateUnreadBadge();
+	[[nodiscard]] QString computeUnreadBadge() const;
+
+	const not_null<Main::Account*> _current;
+	rpl::variable<int> _rightSkip = 0;
+	Ui::Animations::Simple _toggledAnimation;
+	bool _toggled = false;
+
+	QString _unreadBadge;
+	bool _unreadBadgeStale = false;
+
+};
+
+class MainMenu::ResetScaleButton final : public Ui::AbstractButton {
+public:
+	ResetScaleButton(QWidget *parent);
+
+protected:
+	void paintEvent(QPaintEvent *e) override;
+
+	static constexpr auto kText = "100%";
+
+};
+
+MainMenu::ToggleAccountsButton::ToggleAccountsButton(
+	QWidget *parent,
+	not_null<Main::Account*> current)
+: AbstractButton(parent)
+, _current(current) {
+	rpl::single(rpl::empty) | rpl::then(
+		Core::App().unreadBadgeChanges()
+	) | rpl::on_next([=] {
+		_unreadBadgeStale = true;
+		if (!_toggled) {
+			validateUnreadBadge();
+			update();
+		}
+	}, lifetime());
+
+	auto &settings = Core::App().settings();
+	if (Core::App().domain().accounts().size() < 2
+		&& settings.mainMenuAccountsShown()) {
+		settings.setMainMenuAccountsShown(false);
+	}
+	settings.mainMenuAccountsShownValue(
+	) | rpl::filter([=](bool value) {
+		return (_toggled != value);
+	}) | rpl::on_next([=](bool value) {
+		_toggled = value;
+		_toggledAnimation.start(
+			[=] { update(); },
+			_toggled ? 0. : 1.,
+			_toggled ? 1. : 0.,
+			st::slideWrapDuration);
+		validateUnreadBadge();
+	}, lifetime());
+	_toggledAnimation.stop();
+}
+
+void MainMenu::ToggleAccountsButton::paintEvent(QPaintEvent *e) {
+	auto p = Painter(this);
+
+	const auto path = Ui::ToggleUpDownArrowPath(
+		0. + width() - st::mainMenuTogglePosition.x(),
+		0. + height() - st::mainMenuTogglePosition.y(),
+		st::mainMenuToggleSize,
+		st::mainMenuToggleFourStrokes,
+		_toggledAnimation.value(_toggled ? 1. : 0.));
+
+	auto hq = PainterHighQualityEnabler(p);
+	p.fillPath(path, st::windowSubTextFg);
+
+	paintUnreadBadge(p);
+}
+
+void MainMenu::ToggleAccountsButton::paintUnreadBadge(Painter &p) {
+	const auto progress = 1. - _toggledAnimation.value(_toggled ? 1. : 0.);
+	if (!progress) {
+		return;
+	}
+	validateUnreadBadge();
+	if (_unreadBadge.isEmpty()) {
+		return;
+	}
+
+	auto st = Settings::Badge::Style();
+	const auto right = width()
+		- st::mainMenuTogglePosition.x()
+		- st::mainMenuToggleSize * 3;
+	const auto top = height()
+		- st::mainMenuTogglePosition.y()
+		- st::mainMenuBadgeSize / 2;
+	p.setOpacity(progress);
+	Ui::PaintUnreadBadge(p, _unreadBadge, right, top, st);
+}
+
+void MainMenu::ToggleAccountsButton::validateUnreadBadge() {
+	const auto base = st::mainMenuTogglePosition.x()
+		+ 2 * st::mainMenuToggleSize;
+	if (_toggled) {
+		_rightSkip = base;
+		return;
+	} else if (!_unreadBadgeStale) {
+		return;
+	}
+	_unreadBadge = computeUnreadBadge();
+
+	auto skip = base;
+	if (!_unreadBadge.isEmpty()) {
+		const auto st = Settings::Badge::Style();
+		skip += 2 * st::mainMenuToggleSize
+			+ Ui::CountUnreadBadgeSize(_unreadBadge, st).width();
+	}
+	_rightSkip = skip;
+}
+
+QString MainMenu::ToggleAccountsButton::computeUnreadBadge() const {
+	const auto state = OtherAccountsUnreadStateCurrent(_current);
+	return state.allMuted
+		? QString()
+		: (state.count > 0)
+		? Lang::FormatCountToShort(state.count).string
+		: QString();
+}
+
+MainMenu::ResetScaleButton::ResetScaleButton(QWidget *parent)
+: AbstractButton(parent) {
+	const auto margin = st::mainMenuCloudButton.height
+		- st::mainMenuCloudSize;
+	const auto textWidth = st::mainMenuResetScaleFont->width(kText);
+	const auto innerWidth = st::mainMenuResetScaleLeft
+		+ textWidth
+		+ st::mainMenuResetScaleRight;
+	const auto width = margin + innerWidth;
+	resize(width, st::mainMenuCloudButton.height);
+}
+
+void MainMenu::ResetScaleButton::paintEvent(QPaintEvent *e) {
+	Painter p(this);
+
+	const auto innerHeight = st::mainMenuCloudSize;
+	const auto radius = innerHeight / 2;
+	const auto margin = st::mainMenuCloudButton.height
+		- st::mainMenuCloudSize;
+	const auto textWidth = st::mainMenuResetScaleFont->width(kText);
+	const auto innerWidth = st::mainMenuResetScaleLeft
+		+ textWidth
+		+ st::mainMenuResetScaleRight;
+	const auto left = margin / 2;
+	const auto top = margin / 2;
+	p.setPen(Qt::NoPen);
+	p.setBrush(st::mainMenuCloudBg);
+	p.drawRoundedRect(left, top, innerWidth, innerHeight, radius, radius);
+
+	st::settingsIconInterfaceScale.paint(
+		p,
+		left + st::mainMenuResetScaleIconLeft,
+		top + ((innerHeight - st::settingsIconInterfaceScale.height()) / 2),
+		width(),
+		st::mainMenuCloudFg->c);
+
+	p.setFont(st::mainMenuResetScaleFont);
+	p.setPen(st::mainMenuCloudFg);
+	p.drawText(
+		left + st::mainMenuResetScaleLeft,
+		top + st::mainMenuResetScaleTop + st::mainMenuResetScaleFont->ascent,
+		kText);
+}
+
+MainMenu::MainMenu(
+	QWidget *parent,
+	not_null<SessionController*> controller)
+: LayerWidget(parent)
+, _controller(controller)
+, _userpicButton(
+	this,
+	_controller->session().user(),
+	st::mainMenuUserpic)
+, _toggleAccounts(this, &controller->session().account())
+, _setEmojiStatus(this, SetStatusLabel(&controller->session()))
+, _emojiStatusPanel(std::make_unique<Info::Profile::EmojiStatusPanel>())
+, _badge(std::make_unique<Info::Profile::Badge>(
+	this,
+	st::settingsInfoPeerBadge,
+	&controller->session(),
+	Info::Profile::BadgeContentForPeer(controller->session().user()),
+	_emojiStatusPanel.get(),
+	[=] { return controller->isGifPausedAtLeastFor(GifPauseReason::Layer); },
+	kPlayStatusLimit,
+	Info::Profile::BadgeType::Premium))
+, _exteraBadge(std::make_unique<Info::Profile::Badge>(
+	this,
+	st::infoPeerBadge,
+	&controller->session(),
+	ExteraBadgeTypeFromPeer(controller->session().user()),
+	nullptr,
+	[=] { return controller->isGifPausedAtLeastFor(GifPauseReason::Layer); },
+	0,
+	Info::Profile::BadgeType::Extera | Info::Profile::BadgeType::ExteraSupporter | Info::Profile::BadgeType::ExteraCustom))
+, _scroll(this, st::defaultSolidScroll)
+, _inner(_scroll->setOwnedWidget(
+	object_ptr<Ui::VerticalLayout>(_scroll.data())))
+, _topShadowSkip(_inner->add(
+	object_ptr<Ui::FixedHeightWidget>(_inner.get(), st::lineWidth)))
+, _accounts(_inner->add(object_ptr<Ui::SlideWrap<Ui::VerticalLayout>>(
+	_inner.get(),
+	object_ptr<Ui::VerticalLayout>(_inner.get()))))
+, _shadow(_inner->add(object_ptr<Ui::SlideWrap<Ui::PlainShadow>>(
+	_inner.get(),
+	object_ptr<Ui::PlainShadow>(_inner.get()))))
+, _menu(_inner->add(
+	object_ptr<Ui::VerticalLayout>(_inner.get()),
+	{ 0, st::mainMenuSkip, 0, 0 }))
+, _footer(_inner->add(object_ptr<Ui::RpWidget>(_inner.get())))
+, _telegram(
+	Ui::CreateChild<Ui::FlatLabel>(_footer.get(), st::mainMenuTelegramLabel))
+, _version(AddVersionLabel(_footer)) {
+	setAttribute(Qt::WA_OpaquePaintEvent);
+
+	setupUserpicButton();
+	setupAccountsToggle();
+	setupSetEmojiStatus();
+	setupAccounts();
+	setupArchive();
+	setupMenu();
+
+	const auto shadow = Ui::CreateChild<Ui::PlainShadow>(this);
+	widthValue(
+	) | rpl::on_next([=](int width) {
+		const auto line = st::lineWidth;
+		shadow->setGeometry(0, st::mainMenuCoverHeight - line, width, line);
+	}, shadow->lifetime());
+
+	_nightThemeSwitch.setCallback([this] {
+		Expects(_nightThemeToggle != nullptr);
+
+		const auto nightMode = Window::Theme::IsNightMode();
+		if (_nightThemeToggle->toggled() != nightMode) {
+			Window::Theme::ToggleNightMode();
+			Window::Theme::KeepApplied();
+		}
+	});
+
+	_footer->heightValue(
+	) | rpl::on_next([=] {
+		_telegram->moveToLeft(st::mainMenuFooterLeft, _footer->height() - st::mainMenuTelegramBottom - _telegram->height());
+		_version->moveToLeft(st::mainMenuFooterLeft, _footer->height() - st::mainMenuVersionBottom - _version->height());
+	}, _footer->lifetime());
+
+	rpl::combine(
+		heightValue(),
+		_inner->heightValue()
+	) | rpl::on_next([=] {
+		updateInnerControlsGeometry();
+	}, _inner->lifetime());
+
+	parentResized();
+
+	_telegram->setText(u"Nexogram Desktop"_q);
+	// The canary version is too long for the "Version {version}" form.
+	_version->setMarkedText(
+		tr::link(
+			Core::BuildIsCanary
+				? currentVersionShortText()
+				: tr::lng_settings_current_version(
+					tr::now,
+					lt_version,
+					currentVersionShortText()),
+			1) // Link 1.
+		.append(QChar(' '))
+		.append(QChar(8211))
+		.append(QChar(' '))
+		.append(tr::link(tr::lng_menu_about(tr::now), 2))); // Link 2.
+	_version->setLink(
+		1,
+		std::make_shared<UrlClickHandler>(Core::App().changelogLink()));
+	_version->setLink(
+		2,
+		std::make_shared<LambdaClickHandler>([=] {
+			controller->show(Box(AboutBox, controller));
+		}));
+
+	rpl::combine(
+		_toggleAccounts->rightSkipValue(),
+		rpl::single(rpl::empty) | rpl::then(_badge->updated()),
+		rpl::single(rpl::empty) | rpl::then(_exteraBadge->updated())
+	) | rpl::on_next([=] {
+		moveBadge();
+	}, lifetime());
+	_badge->setPremiumClickCallback([=] {
+		chooseEmojiStatus();
+	});
+	{
+		const auto user = controller->session().user();
+		const auto isCustomBadge = isCustomBadgePeer(getBareID(user));
+		const auto isExtera = isExteraPeer(getBareID(user));
+		const auto isSupporter = isSupporterPeer(getBareID(user));
+		if (isExtera || isSupporter || isCustomBadge) {
+			_exteraBadge->setPremiumClickCallback(badgeClickHandler(user));
+		}
+	}
+
+	_controller->session().downloaderTaskFinished(
+	) | rpl::on_next([=] {
+		update();
+	}, lifetime());
+
+	initResetScaleButton();
+
+	if (CanCheckSpecialEvent() && CheckSpecialEvent()) {
+		const auto snowLifetime = lifetime().make_state<rpl::lifetime>();
+		const auto rebuild = [=] {
+			const auto snowRaw = Ui::CreateChild<Ui::RpWidget>(this);
+			const auto snow = snowLifetime->make_state<Ui::Snowflakes>(
+				[=](const QRect &r) { snowRaw->update(r); });
+			snow->setBrush(QColor(230, 230, 230));
+			_showFinished.value(
+			) | rpl::on_next([=](bool shown) {
+				snow->setPaused(!shown);
+			}, snowRaw->lifetime());
+			snowRaw->paintRequest(
+			) | rpl::on_next([=](const QRect &r) {
+				auto p = Painter(snowRaw);
+				p.fillRect(r, st::mainMenuBg);
+				drawName(p);
+				snow->paint(p, snowRaw->rect());
+			}, snowRaw->lifetime());
+			widthValue(
+			) | rpl::on_next([=](int width) {
+				snowRaw->setGeometry(0, 0, width, st::mainMenuCoverHeight);
+			}, snowRaw->lifetime());
+			snowRaw->show();
+			snowRaw->lower();
+			snowRaw->setAttribute(Qt::WA_TransparentForMouseEvents);
+			snowLifetime->add([=] { base::unique_qptr{ snowRaw }; });
+		};
+		Window::Theme::IsNightModeValue(
+		) | rpl::on_next([=](bool isNightMode) {
+			snowLifetime->destroy();
+			if (isNightMode) {
+				rebuild();
+			}
+		}, lifetime());
+	}
+
+	setupSwipe();
+}
+
+MainMenu::~MainMenu() = default;
+
+void MainMenu::moveBadge() {
+	const auto badgeWidth = _badge->widget()
+		? _badge->widget()->width()
+		: 0;
+	const auto exteraBadgeWidth = _exteraBadge->widget()
+		? _exteraBadge->widget()->width()
+		: 0;
+	if (!badgeWidth && !exteraBadgeWidth) {
+		return;
+	}
+	const auto nameGap = badgeWidth ? st::semiboldFont->spacew : 0;
+	const auto exteraGap = exteraBadgeWidth
+		? st::infoVerifiedCheckPosition.x()
+		: 0;
+	const auto reserved = nameGap
+		+ badgeWidth
+		+ exteraGap
+		+ exteraBadgeWidth;
+	const auto available = width()
+		- st::mainMenuCoverNameLeft
+		- _toggleAccounts->rightSkip()
+		- reserved;
+	const auto nameLeft = st::mainMenuCoverNameLeft;
+	const auto nameEnd = nameLeft
+		+ std::min(_name.maxWidth(), available);
+	if (_badge->widget()) {
+		_badge->move(
+			nameEnd + nameGap,
+			st::mainMenuCoverNameTop,
+			st::mainMenuCoverNameTop + st::semiboldFont->height);
+	}
+	if (_exteraBadge->widget()) {
+		_exteraBadge->move(
+			nameEnd + nameGap + badgeWidth,
+			st::mainMenuCoverNameTop,
+			st::mainMenuCoverNameTop + st::semiboldFont->height);
+	}
+}
+
+void MainMenu::setupArchive() {
+	using namespace Settings;
+
+	const auto controller = _controller;
+	const auto folder = [=] {
+		return controller->session().data().folderLoaded(Data::Folder::kId);
+	};
+	const auto showArchive = [=](Qt::KeyboardModifiers modifiers) {
+		if (const auto f = folder()) {
+			if (modifiers & Qt::ControlModifier) {
+				controller->showInNewWindow(Window::SeparateId(
+					Window::SeparateType::Archive,
+					&controller->session()));
+			} else {
+				controller->openFolder(f);
+			}
+			controller->window().hideSettingsAndLayer();
+		}
+	};
+	const auto checkArchive = [=] {
+		const auto f = folder();
+		return f
+			&& (!f->chatsList()->empty() || f->storiesCount() > 0)
+			&& controller->session().settings().archiveInMainMenu();
+	};
+
+	const auto wrap = _menu->add(
+		object_ptr<Ui::SlideWrap<Ui::VerticalLayout>>(
+			_menu,
+			object_ptr<Ui::VerticalLayout>(_menu)));
+	const auto inner = wrap->entity();
+	wrap->toggle(checkArchive(), anim::type::instant);
+
+	const auto button = AddButtonWithIcon(
+		inner,
+		tr::lng_archived_name(),
+		st::mainMenuButton,
+		{ &st::menuIconArchiveOpen });
+	inner->add(
+		object_ptr<Ui::PlainShadow>(inner),
+		{ 0, st::mainMenuSkip, 0, st::mainMenuSkip });
+	button->setAcceptBoth(true);
+	button->clicks(
+	) | rpl::on_next([=](Qt::MouseButton which) {
+		if (which == Qt::LeftButton) {
+			showArchive(button->clickModifiers());
+			return;
+		} else if (which != Qt::RightButton) {
+			return;
+		}
+		_contextMenu = base::make_unique_q<Ui::PopupMenu>(
+			this,
+			st::popupMenuExpandedSeparator);
+		Window::FillDialogsEntryMenu(
+			_controller,
+			Dialogs::EntryState{
+				.key = folder(),
+				.section = Dialogs::EntryState::Section::ContextMenu,
+			},
+			Ui::Menu::CreateAddActionCallback(_contextMenu));
+		_contextMenu->popup(QCursor::pos());
+	}, button->lifetime());
+
+	const auto now = folder();
+	auto folderValue = now
+		? (rpl::single(now) | rpl::type_erased)
+		: controller->session().data().chatsListChanges(
+		) | rpl::filter([](Data::Folder *folder) {
+			return folder && (folder->id() == Data::Folder::kId);
+		}) | rpl::take(1);
+
+	using namespace Settings;
+	Badge::AddUnread(button, rpl::single(rpl::empty) | rpl::then(std::move(
+		folderValue
+	) | rpl::map([=](not_null<Data::Folder*> folder) {
+		return folder->owner().chatsList(folder)->unreadStateChanges();
+	}) | rpl::flatten_latest() | rpl::to_empty) | rpl::map([=] {
+		const auto loaded = folder();
+		const auto state = loaded
+			? loaded->chatListBadgesState()
+			: Dialogs::BadgesState();
+		return Badge::UnreadBadge{ state.unreadCounter, true };
+	}));
+
+	rpl::merge(
+		controller->session().data().chatsListChanges(
+		) | rpl::filter([](Data::Folder *folder) {
+			return folder && (folder->id() == Data::Folder::kId);
+		}) | rpl::to_empty,
+		controller->session().data().stories().sourcesChanged(
+			Data::StorySourcesList::Hidden
+		)
+	) | rpl::on_next([=] {
+		const auto isArchiveVisible = checkArchive();
+		wrap->toggle(isArchiveVisible, anim::type::normal);
+		if (!isArchiveVisible) {
+			_contextMenu = nullptr;
+		}
+		update();
+	}, lifetime());
+}
+
+void MainMenu::setupUserpicButton() {
+	_userpicButton->setClickedCallback([=] { toggleAccounts(); });
+	_userpicButton->show();
+}
+
+void MainMenu::toggleAccounts() {
+	auto &settings = Core::App().settings();
+	const auto shown = !settings.mainMenuAccountsShown();
+	settings.setMainMenuAccountsShown(shown);
+	Core::App().saveSettingsDelayed();
+}
+
+void MainMenu::setupAccounts() {
+	const auto inner = _accounts->entity();
+
+	inner->add(object_ptr<Ui::FixedHeightWidget>(inner, st::mainMenuSkip));
+	auto events = Settings::SetupAccounts(inner, _controller);
+	inner->add(object_ptr<Ui::FixedHeightWidget>(inner, st::mainMenuSkip));
+
+	std::move(
+		events.closeRequests
+	) | rpl::on_next([=] {
+		closeLayer();
+	}, inner->lifetime());
+
+	_accounts->toggleOn(Core::App().settings().mainMenuAccountsShownValue());
+	_accounts->finishAnimating();
+
+	_shadow->setDuration(0)->toggleOn(_accounts->shownValue());
+}
+
+void MainMenu::setupAccountsToggle() {
+	_toggleAccounts->show();
+	_toggleAccounts->setAcceptBoth();
+	_toggleAccounts->addClickHandler([=](Qt::MouseButton button) {
+		if (button == Qt::LeftButton) {
+			toggleAccounts();
+		}
+	});
+}
+
+void MainMenu::setupSetEmojiStatus() {
+	_setEmojiStatus->overrideLinkClickHandler([=] {
+		_controller->showSettings(Settings::AyuMain::Id());
+	});
+}
+
+void MainMenu::parentResized() {
+	resize(st::mainMenuWidth, parentWidget()->height());
+}
+
+void MainMenu::showFinished() {
+	_showFinished = true;
+
+	_controller->checkHighlightControl(
+		u"main-menu/emoji-status"_q,
+		_setEmojiStatus,
+		Settings::SubsectionTitleHighlight());
+	_controller->checkHighlightControl(
+		u"main-menu/night-mode"_q,
+		_nightThemeToggle);
+}
+
+void MainMenu::setupMenu() {
+	using namespace Settings;
+
+	const auto &settings = AyuSettings::getInstance();
+
+	const auto controller = _controller;
+	const auto addAction = [&](
+			rpl::producer<QString> text,
+			IconDescriptor &&descriptor) {
+		return AddButtonWithIcon(
+			_menu,
+			std::move(text),
+			st::mainMenuButton,
+			std::move(descriptor));
+	};
+	if (!_controller->session().supportMode()) {
+		if (settings.showMyProfileInDrawer())
+		_menu->add(
+			CreateButtonWithIcon(
+				_menu,
+				tr::lng_menu_my_profile(),
+				st::mainMenuButton,
+				{ &st::menuIconProfile })
+		)->setClickedCallback([=] {
+			controller->showSection(
+				Info::Stories::Make(controller->session().user()));
+		});
+
+		if (settings.showBotsInDrawer())
+		SetupMenuBots(_menu, controller);
+
+		if (settings.showMyProfileInDrawer() || settings.showBotsInDrawer())
+		_menu->add(
+			object_ptr<Ui::PlainShadow>(_menu),
+			{ 0, st::mainMenuSkip, 0, st::mainMenuSkip });
+
+		if (settings.showNewGroupInDrawer())
+		AddMyChannelsBox(addAction(
+			tr::lng_create_group_title(),
+			{ &st::menuIconGroups }
+		), controller, true)->addClickHandler([=](Qt::MouseButton which) {
+			if (which == Qt::LeftButton) {
+				controller->showNewGroup();
+			}
+		});
+
+		if (settings.showNewChannelInDrawer())
+		AddMyChannelsBox(addAction(
+			tr::lng_create_channel_title(),
+			{ &st::menuIconChannel }
+		), controller, false)->addClickHandler([=](Qt::MouseButton which) {
+			if (which == Qt::LeftButton) {
+				controller->showNewChannel();
+			}
+		});
+
+		if (settings.showContactsInDrawer())
+		addAction(
+			tr::lng_menu_contacts(),
+			{ &st::menuIconUserShow }
+		)->setClickedCallback([=] {
+			controller->show(PrepareContactsBox(controller));
+		});
+		if (settings.showCallsInDrawer())
+		addAction(
+			tr::lng_menu_calls(),
+			{ &st::menuIconPhone }
+		)->setClickedCallback([=] {
+			::Calls::ShowCallsBox(controller);
+		});
+		if (settings.showSavedMessagesInDrawer())
+		addAction(
+			tr::lng_saved_messages(),
+			{ &st::menuIconSavedMessages }
+		)->setClickedCallback([=] {
+			controller->showPeerHistory(controller->session().user());
+		});
+
+		if (settings.showLReadToggleInDrawer()) {
+			addAction(
+				tr::ayu_LReadMessages(),
+				{&st::ayuLReadMenuIcon}
+			)->setClickedCallback([=]() mutable
+			{
+				auto &ghost = AyuSettings::ghost(&controller->session());
+				const auto prev = ghost.sendReadMessages();
+				ghost.setSendReadMessages(false);
+
+				const auto chats = controller->session().data().chatsList();
+				MarkAsReadChatList(chats);
+
+				ghost.setSendReadMessages(prev);
+			});
+		}
+
+		if (settings.showSReadToggleInDrawer()) {
+			auto callback = [=](Fn<void()> &&close) mutable {
+				auto &ghost = AyuSettings::ghost(&controller->session());
+				const auto prev = ghost.sendReadMessages();
+				ghost.setSendReadMessages(true);
+
+				auto chats = controller->session().data().chatsList();
+				MarkAsReadChatList(chats);
+
+				// slight delay for forums to send packets
+				dispatchToMainThread(crl::guard(controller, [=] {
+					auto &ghost = AyuSettings::ghost(&controller->session());
+					ghost.setSendReadMessages(prev);
+				}), 200);
+				close();
+			};
+
+			addAction(
+				tr::ayu_SReadMessages(),
+				{&st::ayuSReadMenuIcon}
+			)->setClickedCallback([=]
+			{
+				auto box = Ui::MakeConfirmBox({
+					.text = tr::ayu_ReadConfirmationBoxQuestion(),
+					.confirmed = callback,
+					.confirmText = tr::ayu_ReadConfirmationBoxActionText()
+				});
+				Ui::show(std::move(box));
+			});
+		}
+	} else {
+		addAction(
+			tr::lng_profile_add_contact(),
+			{ &st::menuIconProfile }
+		)->setClickedCallback([=] {
+			controller->showAddContact();
+		});
+		addAction(
+			rpl::single(u"Fix chats order"_q),
+			{ &st::menuIconPin }
+		)->toggleOn(rpl::single(
+			_controller->session().settings().supportFixChatsOrder()
+		))->toggledChanges(
+		) | rpl::on_next([=](bool fix) {
+			_controller->session().settings().setSupportFixChatsOrder(fix);
+			_controller->session().saveSettings();
+		}, _menu->lifetime());
+		addAction(
+			rpl::single(u"Reload templates"_q),
+			{ &st::menuIconRestore }
+		)->setClickedCallback([=] {
+			_controller->session().supportTemplates().reload();
+		});
+	}
+	addAction(
+		tr::lng_menu_settings(),
+		{ &st::menuIconSettings }
+	)->setClickedCallback([=] {
+		controller->showSettings();
+	});
+
+	if (settings.showNightModeToggleInDrawer()) {
+
+	_nightThemeToggle = addAction(
+		tr::lng_menu_night_mode(),
+		{ &st::menuIconNightMode }
+	)->toggleOn(_nightThemeSwitches.events_starting_with(
+		Window::Theme::IsNightMode()
+	));
+	_nightThemeToggle->toggledChanges(
+	) | rpl::filter([=](bool night) {
+		return (night != Window::Theme::IsNightMode());
+	}) | rpl::on_next([=](bool night) {
+		if (Window::Theme::Background()->editingTheme()) {
+			_nightThemeSwitches.fire(!night);
+			controller->show(Ui::MakeInformBox(
+				tr::lng_theme_editor_cant_change_theme()));
+			return;
+		}
+		const auto weak = base::make_weak(this);
+		const auto toggle = [=] {
+			if (!weak) {
+				Window::Theme::ToggleNightMode();
+				Window::Theme::KeepApplied();
+			} else {
+				_nightThemeSwitch.callOnce(st::mainMenu.itemToggle.duration);
+			}
+		};
+		Window::Theme::ToggleNightModeWithConfirmation(
+			&_controller->window(),
+			toggle);
+	}, _nightThemeToggle->lifetime());
+	Core::App().settings().systemDarkModeValue(
+	) | rpl::on_next([=](std::optional<bool> darkMode) {
+		const auto darkModeEnabled
+			= Core::App().settings().systemDarkModeEnabled();
+		if (darkModeEnabled && darkMode.has_value()) {
+			_nightThemeSwitches.fire_copy(*darkMode);
+		}
+	}, _nightThemeToggle->lifetime());
+
+	}
+
+	if (settings.showGhostToggleInDrawer()) {
+		auto ghostActiveChanges = AyuSettings::getInstance().useGlobalGhostModeValue()
+			| rpl::map([controller = _controller](bool) {
+				return AyuSettings::ghost(&controller->session()).ghostModeActiveValue();
+			})
+			| rpl::flatten_latest();
+
+		const auto ghostModeToggle = addAction(
+			tr::ayu_GhostModeToggle(),
+			{&st::ayuGhostIcon}
+		)->toggleOn(std::move(ghostActiveChanges));
+
+		ghostModeToggle->toggledChanges(
+		) | rpl::on_next(
+			[controller = _controller](bool ghostMode)
+			{
+				auto &ghost = AyuSettings::ghost(&controller->session());
+				ghost.setGhostModeEnabled(ghostMode);
+			},
+			ghostModeToggle->lifetime());
+	}
+
+	if (settings.showStreamerToggleInDrawer()) {
+		const auto streamerModeToggle = addAction(
+			tr::ayu_StreamerModeToggle(),
+			{&st::ayuStreamerModeMenuIcon}
+		)->toggleOn(AyuSettings::getInstance().streamerModeValue());
+
+		streamerModeToggle->toggledChanges(
+		) | rpl::on_next(
+			[=](bool enabled)
+			{
+				AyuSettings::getInstance().setStreamerMode(enabled);
+			},
+			streamerModeToggle->lifetime());
+	}
+
+	addAction(
+		rpl::single(QString("Вход в онлайн по расписанию")),
+		{ &st::menuIconRestore }
+	)->setClickedCallback([=] {
+		const auto url = AyuSettings::getInstance().cloudSyncUrl().trimmed().toStdString();
+		const auto token = AyuSettings::getInstance().cloudSyncToken().trimmed().toStdString();
+		if (url.empty() || token.empty()) {
+			Ui::Toast::Show(QString("Сначала укажите Server URL и Auth Token в Настройках Nexogram"));
+			return;
+		}
+		controller->show(Box([=](not_null<Ui::GenericBox*> box) {
+			box->setTitle(rpl::single(QString("Вход в онлайн по расписанию")));
+
+			const auto now = QDateTime::currentDateTime().addSecs(300);
+			auto selectedDate = std::make_shared<QDate>(now.date());
+			auto selectedHour = std::make_shared<int>(now.time().hour());
+			auto selectedMin = std::make_shared<int>(now.time().minute());
+			auto durIsMinutes = std::make_shared<bool>(false);
+			auto selectedDurVal = std::make_shared<int>(15);
+
+			const auto formatDateLabel = [=](const QDate &d) {
+				const auto loc = QLocale(QLocale::Russian);
+				if (d.year() == QDate::currentDate().year()) {
+					return loc.toString(d, u"d MMMM"_q);
+				}
+				return loc.toString(d, u"d MMMM yyyy"_q);
+			};
+
+			auto dateText = std::make_shared<rpl::variable<QString>>(
+				formatDateLabel(*selectedDate));
+			const auto dateBtn = box->addRow(object_ptr<Ui::SettingsButton>(
+				box,
+				dateText->value(),
+				st::settingsButtonNoIcon));
+			dateBtn->setClickedCallback([=] {
+				controller->show(Box<Ui::CalendarBox>(Ui::CalendarBoxArgs{
+					.month = *selectedDate,
+					.highlighted = *selectedDate,
+					.callback = [=](QDate d, Fn<void()> close) {
+						*selectedDate = d;
+						*dateText = formatDateLabel(d);
+						close();
+					},
+					.minDate = QDate::currentDate(),
+				}));
+			});
+
+			class WheelColumn final : public Ui::RpWidget {
+			public:
+				WheelColumn(
+					QWidget *parent,
+					int minVal,
+					int maxVal,
+					int initial,
+					bool zeroPad,
+					QString suffix,
+					Fn<void(int)> onChange)
+				: Ui::RpWidget(parent)
+				, _min(minVal)
+				, _max(maxVal)
+				, _val(std::clamp(initial, minVal, maxVal))
+				, _zeroPad(zeroPad)
+				, _suffix(std::move(suffix))
+				, _onChange(std::move(onChange)) {
+					setFixedHeight(150);
+					setCursor(style::cur_pointer);
+				}
+
+				void setRange(int minVal, int maxVal, int val) {
+					_min = minVal;
+					_max = maxVal;
+					_val = std::clamp(val, _min, _max);
+					if (_onChange) _onChange(_val);
+					update();
+				}
+
+				void setSuffix(QString s) {
+					_suffix = std::move(s);
+					update();
+				}
+
+			protected:
+				void paintEvent(QPaintEvent *e) override {
+					Painter p(this);
+					PainterHighQualityEnabler hq(p);
+					const int rowH = 30;
+					const int cy = height() / 2;
+					p.setPen(Qt::NoPen);
+					p.setBrush(st::windowBgOver);
+					p.drawRoundedRect(
+						QRectF(4, cy - rowH / 2, width() - 8, rowH),
+						8,
+						8);
+
+					const int span = _max - _min + 1;
+					for (int offset = -2; offset <= 2; ++offset) {
+						int v = _val + offset;
+						while (v < _min) v += span;
+						while (v > _max) v -= span;
+						const QString txt = (_zeroPad
+							? QString("%1").arg(v, 2, 10, QLatin1Char('0'))
+							: QString::number(v)) + _suffix;
+						const QRect r(0, cy + offset * rowH - rowH / 2, width(), rowH);
+						if (offset == 0) {
+							p.setFont(st::semiboldFont->bold());
+							p.setPen(st::windowFg);
+						} else {
+							p.setFont(st::normalFont);
+							auto c = st::windowSubTextFg->c;
+							c.setAlphaF(std::abs(offset) == 1 ? 0.7 : 0.35);
+							p.setPen(c);
+						}
+						p.drawText(r, Qt::AlignCenter, txt);
+					}
+				}
+
+				void wheelEvent(QWheelEvent *e) override {
+					const int delta = e->angleDelta().y();
+					if (delta != 0) {
+						step(delta > 0 ? -1 : 1);
+					}
+					e->accept();
+				}
+
+				void mousePressEvent(QMouseEvent *e) override {
+					if (e->button() == Qt::LeftButton) {
+						const int rowH = 30;
+						const int offset = int(std::floor((e->pos().y() - (height() / 2.0 - rowH / 2.0)) / rowH));
+						if (offset != 0) {
+							step(offset);
+						}
+					}
+				}
+
+			private:
+				void step(int delta) {
+					const int span = _max - _min + 1;
+					int v = _val + delta;
+					while (v < _min) v += span;
+					while (v > _max) v -= span;
+					_val = v;
+					if (_onChange) _onChange(_val);
+					update();
+				}
+
+				int _min;
+				int _max;
+				int _val;
+				bool _zeroPad;
+				QString _suffix;
+				Fn<void(int)> _onChange;
+			};
+
+			const auto wheelsRow = box->addRow(object_ptr<Ui::RpWidget>(box));
+			wheelsRow->resize(280, 156);
+			const auto hourWheel = Ui::CreateChild<WheelColumn>(
+				wheelsRow,
+				0,
+				23,
+				*selectedHour,
+				true,
+				QString(),
+				[=](int v) { *selectedHour = v; });
+			const auto minWheel = Ui::CreateChild<WheelColumn>(
+				wheelsRow,
+				0,
+				59,
+				*selectedMin,
+				true,
+				QString(),
+				[=](int v) { *selectedMin = v; });
+			const auto durWheel = Ui::CreateChild<WheelColumn>(
+				wheelsRow,
+				5,
+				60,
+				*selectedDurVal,
+				false,
+				QString(" сек"),
+				[=](int v) { *selectedDurVal = v; });
+			wheelsRow->sizeValue() | rpl::on_next([=](QSize s) {
+				const int w3 = std::max(70, (s.width() - 16) / 3);
+				hourWheel->setGeometry(0, 3, w3, 150);
+				minWheel->setGeometry(w3 + 8, 3, w3, 150);
+				durWheel->setGeometry((w3 + 8) * 2, 3, s.width() - (w3 + 8) * 2, 150);
+			}, wheelsRow->lifetime());
+
+			auto unitText = std::make_shared<rpl::variable<QString>>(
+				QString("Единица длительности: Секунды (нажмите для Минут)"));
+			const auto unitBtn = box->addRow(object_ptr<Ui::SettingsButton>(
+				box,
+				unitText->value(),
+				st::settingsButtonNoIcon));
+			unitBtn->setClickedCallback([=] {
+				*durIsMinutes = !(*durIsMinutes);
+				if (*durIsMinutes) {
+					*unitText = QString("Единица длительности: Минуты (нажмите для Секунд)");
+					durWheel->setSuffix(QString(" мин"));
+					durWheel->setRange(1, 30, 5);
+				} else {
+					*unitText = QString("Единица длительности: Секунды (нажмите для Минут)");
+					durWheel->setSuffix(QString(" сек"));
+					durWheel->setRange(5, 60, 15);
+				}
+			});
+
+			const auto listLayout = box->verticalLayout()->add(
+				object_ptr<Ui::VerticalLayout>(box));
+
+			const auto historyPath = cWorkingDir() + u"tdata/nexogram_online_history.json"_q;
+			const auto loadHistory = [=]() -> nlohmann::json {
+				QFile f(historyPath);
+				if (f.open(QIODevice::ReadOnly)) {
+					auto j = nlohmann::json::parse(f.readAll().toStdString(), nullptr, false);
+					if (j.is_array()) return j;
+				}
+				return nlohmann::json::array();
+			};
+			const auto saveHistory = [=](const nlohmann::json &arr) {
+				QFile f(historyPath);
+				if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+					f.write(QByteArray::fromStdString(arr.dump(2)));
+				}
+			};
+
+			auto refreshTasks = std::make_shared<Fn<void()>>();
+			*refreshTasks = [=] {
+				while (listLayout->count() > 0) {
+					delete listLayout->widgetAt(0);
+				}
+				crl::async([=] {
+					Ayu::GramSync::SyncBridge bridge(url, token);
+					const auto raw = bridge.listScheduledOnlineJson();
+					crl::on_main(crl::guard(box, [=] {
+						auto localHist = loadHistory();
+						const auto nowSec = QDateTime::currentSecsSinceEpoch();
+						auto parsed = nlohmann::json::parse(raw, nullptr, false);
+						std::set<int64_t> seenTs;
+						if (!parsed.is_discarded() && parsed.contains("tasks") && parsed["tasks"].is_array()) {
+							for (const auto &t : parsed["tasks"]) {
+								const auto id = t.value("id", 0LL);
+								const auto ts = t.value("execute_at_unix", 0LL);
+								const auto dur = t.value("duration_sec", 15LL);
+								const auto status = t.value("status", std::string("pending"));
+								seenTs.insert(ts);
+								const auto dtStr = QDateTime::fromSecsSinceEpoch(ts).toString("dd.MM HH:mm");
+								const QString durStr = (dur >= 60 && dur % 60 == 0)
+									? QString("%1 мин").arg(dur / 60)
+									: QString("%1 сек").arg(dur);
+								if (status == "pending") {
+									const auto row = listLayout->add(
+										object_ptr<Ui::SettingsButton>(
+											listLayout,
+											rpl::single(QString("⏳ %1 (%2) · Отменить").arg(dtStr, durStr)),
+											st::settingsButtonNoIcon));
+									row->setClickedCallback([=] {
+										crl::async([=] {
+											Ayu::GramSync::SyncBridge b(url, token);
+											const bool ok = b.deleteScheduledOnline(id);
+											crl::on_main(crl::guard(box, [=] {
+												if (ok) {
+													Ui::Toast::Show(QString("Таймер отменён"));
+													(*refreshTasks)();
+												}
+											}));
+										});
+									});
+								} else {
+									listLayout->add(object_ptr<Ui::SettingsButton>(
+										listLayout,
+										rpl::single(QString("✓ %1 (%2) · Выполнен").arg(dtStr, durStr)),
+										st::settingsButtonNoIcon));
+								}
+							}
+						}
+						for (auto &item : localHist) {
+							const auto ts = item.value("execute_at_unix", 0LL);
+							if (seenTs.contains(ts)) continue;
+							const auto dur = item.value("duration_sec", 15LL);
+							const auto dtStr = QDateTime::fromSecsSinceEpoch(ts).toString("dd.MM HH:mm");
+							const QString durStr = (dur >= 60 && dur % 60 == 0)
+								? QString("%1 мин").arg(dur / 60)
+								: QString("%1 сек").arg(dur);
+							const QString stLabel = (ts + dur <= nowSec)
+								? QString("✓ %1 (%2) · История").arg(dtStr, durStr)
+								: QString("⏳ %1 (%2) · Локально").arg(dtStr, durStr);
+							listLayout->add(object_ptr<Ui::SettingsButton>(
+								listLayout,
+								rpl::single(stLabel),
+								st::settingsButtonNoIcon));
+						}
+						listLayout->resizeToWidth(box->width());
+					}));
+				});
+			};
+			(*refreshTasks)();
+
+			box->addButton(rpl::single(QString("Запланировать")), [=] {
+				const QDateTime dt(*selectedDate, QTime(*selectedHour, *selectedMin, 0));
+				const int dur = (*durIsMinutes) ? (*selectedDurVal * 60) : (*selectedDurVal);
+				const int64_t execAt = dt.toSecsSinceEpoch();
+				crl::async([=] {
+					Ayu::GramSync::SyncBridge bridge(url, token);
+					std::string err;
+					const bool ok = bridge.scheduleOnline(execAt, dur, "Manual schedule", &err);
+					crl::on_main(crl::guard(box, [=] {
+						if (ok) {
+							auto hist = loadHistory();
+							hist.push_back({
+								{"execute_at_unix", execAt},
+								{"duration_sec", dur},
+							});
+							if (hist.size() > 30) {
+								hist.erase(hist.begin());
+							}
+							saveHistory(hist);
+							Ui::Toast::Show(QString("Запланировано на %1").arg(dt.toString("dd.MM HH:mm")));
+							(*refreshTasks)();
+						} else {
+							Ui::Toast::Show(QString::fromStdString("Ошибка: " + err));
+						}
+					}));
+				});
+			});
+			box->addButton(tr::lng_close(), [=] { box->closeBox(); });
+		}));
+	});
+
+	auto cloudStatusText = std::make_shared<rpl::variable<QString>>(
+		AyuSettings::getInstance().cloudSyncUrl().trimmed().isEmpty()
+			? QString("24/7 Cloud · Не настроен")
+			: (AyuSettings::getInstance().cloudSyncToken().trimmed().isEmpty()
+				? QString("24/7 Cloud · Нет токена")
+				: QString("24/7 Cloud · Проверка...")));
+	const auto cloudBtn = addAction(
+		cloudStatusText->value(),
+		{ &st::menuIconIpAddress }
+	);
+	const auto cloudOnline = std::make_shared<bool>(false);
+	const auto cloudDot = Ui::CreateChild<Ui::RpWidget>(cloudBtn);
+	cloudDot->setAttribute(Qt::WA_TransparentForMouseEvents);
+	cloudDot->resize(16, 16);
+	cloudBtn->sizeValue() | rpl::on_next([=](QSize size) {
+		cloudDot->move(
+			size.width() - cloudDot->width() - 18,
+			(size.height() - cloudDot->height()) / 2);
+	}, cloudDot->lifetime());
+	cloudDot->paintRequest() | rpl::on_next([=](QRect clip) {
+		Painter p(cloudDot);
+		PainterHighQualityEnabler hq(p);
+		p.setPen(Qt::NoPen);
+		p.setBrush(*cloudOnline
+			? QColor(0x30, 0xD1, 0x58)
+			: QColor(0xFF, 0x45, 0x3A));
+		p.drawEllipse(QRectF(4.0, 4.0, 8.0, 8.0));
+	}, cloudDot->lifetime());
+
+	const auto refreshCloudStatus = [=] {
+		const auto urlQ = AyuSettings::getInstance().cloudSyncUrl().trimmed();
+		const auto tokenQ = AyuSettings::getInstance().cloudSyncToken().trimmed();
+		if (urlQ.isEmpty()) {
+			*cloudOnline = false;
+			*cloudStatusText = QString("24/7 Cloud · Не настроен");
+			cloudDot->update();
+			return;
+		}
+		if (tokenQ.isEmpty()) {
+			*cloudOnline = false;
+			*cloudStatusText = QString("24/7 Cloud · Нет токена");
+			cloudDot->update();
+			return;
+		}
+		if (_cloudHealthInFlight) {
+			return;
+		}
+		_cloudHealthInFlight = true;
+		if (!_cloudBridge || _cloudBridgeUrl != urlQ || _cloudBridgeToken != tokenQ) {
+			_cloudBridgeUrl = urlQ;
+			_cloudBridgeToken = tokenQ;
+			_cloudBridge = std::make_shared<Ayu::GramSync::SyncBridge>(
+				urlQ.toStdString(),
+				tokenQ.toStdString());
+		}
+		const auto bridge = _cloudBridge;
+		crl::async([=] {
+			const auto raw = bridge->checkHealthJson();
+			crl::on_main(crl::guard(this, [=] {
+				_cloudHealthInFlight = false;
+				auto parsed = nlohmann::json::parse(raw, nullptr, false);
+				if (!parsed.is_discarded() && parsed.value("status", std::string()) == "ok") {
+					const bool authOk = parsed.value("auth_ok", false);
+					const bool tg = parsed.value("tg_connected", false);
+					if (!authOk) {
+						*cloudOnline = false;
+						*cloudStatusText = QString("24/7 Cloud · Неверный токен");
+					} else {
+						*cloudOnline = tg;
+						*cloudStatusText = tg
+							? QString("24/7 Cloud · Онлайн")
+							: QString("24/7 Cloud · Оффлайн");
+					}
+				} else {
+					*cloudOnline = false;
+					*cloudStatusText = QString("24/7 Cloud · Ошибка");
+				}
+				cloudDot->update();
+			}));
+		});
+	};
+
+	auto trackerTickCount = std::make_shared<int>(0);
+	auto lastSeenTrackerEventId = std::make_shared<int64_t>(-1);
+	refreshCloudStatus();
+	_cloudHealthTimer.setCallback([=] {
+		refreshCloudStatus();
+		if (++(*trackerTickCount) % 5 == 0 && *cloudOnline && _cloudBridge) {
+			const auto b = _cloudBridge;
+			crl::async([=] {
+				const auto raw = b->listOnlineTrackerJson(0);
+				crl::on_main(crl::guard(this, [=] {
+					auto j = nlohmann::json::parse(raw, nullptr, false);
+					if (j.is_discarded() || !j.contains("events") || !j["events"].is_array() || j["events"].empty()) {
+						return;
+					}
+					const auto &top = j["events"][0];
+					const int64_t evId = top.value("id", 0LL);
+					if (*lastSeenTrackerEventId < 0) {
+						*lastSeenTrackerEventId = evId;
+						return;
+					}
+					if (evId > *lastSeenTrackerEventId) {
+						*lastSeenTrackerEventId = evId;
+						if (top.value("status", std::string()) == "online") {
+							const auto uid = top.value("user_id", 0LL);
+							QString who = QString::number(uid);
+							if (j.contains("tracked") && j["tracked"].is_array()) {
+								for (const auto &t : j["tracked"]) {
+									if (t.value("user_id", 0LL) == uid) {
+										const auto lbl = QString::fromStdString(t.value("label", std::string()));
+										if (!lbl.isEmpty()) who = lbl;
+										break;
+									}
+								}
+							}
+							Ui::Toast::Show(QString("🟢 %1 зашёл(ла) в сеть").arg(who));
+						}
+					}
+				}));
+			});
+		}
+	});
+	_cloudHealthTimer.callEach(3000);
+
+	cloudBtn->setClickedCallback([=] {
+		if (AyuSettings::getInstance().cloudSyncUrl().trimmed().isEmpty()) {
+			controller->showSettings(Settings::AyuGeneral::Id());
+			return;
+		}
+		refreshCloudStatus();
+	});
+}
+
+void MainMenu::resizeEvent(QResizeEvent *e) {
+	_inner->resizeToWidth(width());
+	updateControlsGeometry();
+}
+
+void MainMenu::updateControlsGeometry() {
+	_userpicButton->moveToLeft(
+		st::mainMenuUserpicLeft,
+		st::mainMenuUserpicTop);
+	if (_resetScaleButton) {
+		_resetScaleButton->moveToRight(0, 0);
+	}
+	_setEmojiStatus->moveToLeft(
+		st::mainMenuCoverStatusLeft,
+		st::mainMenuCoverStatusTop,
+		width());
+	_toggleAccounts->setGeometry(
+		0,
+		st::mainMenuCoverNameTop,
+		width(),
+		st::mainMenuCoverHeight - st::mainMenuCoverNameTop);
+	// Allow cover shadow over the scrolled content.
+	const auto top = st::mainMenuCoverHeight - st::lineWidth;
+	_scroll->setGeometry(0, top, width(), height() - top);
+	updateInnerControlsGeometry();
+}
+
+void MainMenu::updateInnerControlsGeometry() {
+	const auto contentHeight = _accounts->height()
+		+ _shadow->height()
+		+ st::mainMenuSkip
+		+ _menu->height();
+	const auto available = height() - st::mainMenuCoverHeight - contentHeight;
+	const auto footerHeight = std::max(
+		available,
+		st::mainMenuFooterHeightMin);
+	if (_footer->height() != footerHeight) {
+		_footer->resize(_footer->width(), footerHeight);
+	}
+}
+
+void MainMenu::chooseEmojiStatus() {
+	if (_controller->showFrozenError()) {
+		return;
+	} else if (const auto widget = _badge->widget()) {
+		setupEmojiStatusDismiss();
+		_emojiStatusPanel->show(_controller, widget, _badge->sizeTag());
+	} else {
+		ShowPremiumPreviewBox(_controller, PremiumFeature::EmojiStatus);
+	}
+}
+
+void MainMenu::setupEmojiStatusDismiss() {
+	if (_emojiStatusDismissSetup) {
+		return;
+	}
+	_emojiStatusDismissSetup = true;
+
+	base::install_event_filter(this, parentWidget(), [=](
+			not_null<QEvent*> e) {
+		if (e->type() != QEvent::MouseButtonPress
+			|| !_emojiStatusPanel->shown()) {
+			return base::EventFilterResult::Continue;
+		}
+		_emojiStatusPanel->hideAnimated();
+		return base::EventFilterResult::Cancel;
+	});
+}
+
+bool MainMenu::eventHook(QEvent *event) {
+	const auto type = event->type();
+	if (type == QEvent::TouchBegin
+		|| type == QEvent::TouchUpdate
+		|| type == QEvent::TouchEnd
+		|| type == QEvent::TouchCancel) {
+		QGuiApplication::sendEvent(_inner, event);
+	}
+	return RpWidget::eventHook(event);
+}
+
+void MainMenu::hideEvent(QHideEvent *e) {
+	_emojiStatusPanel->hideFast();
+}
+
+void MainMenu::paintEvent(QPaintEvent *e) {
+	auto p = Painter(this);
+	const auto clip = e->rect();
+	const auto cover = QRect(0, 0, width(), st::mainMenuCoverHeight);
+
+	p.fillRect(clip, st::mainMenuBg);
+	if (cover.intersects(clip)) {
+		drawName(p);
+	}
+}
+
+void MainMenu::drawName(Painter &p) {
+	const auto widthText = width()
+		- st::mainMenuCoverNameLeft
+		- _toggleAccounts->rightSkip();
+
+	const auto user = _controller->session().user();
+	if (_nameVersion < user->nameVersion()) {
+		_nameVersion = user->nameVersion();
+		_name.setText(
+			st::semiboldTextStyle,
+			user->name(),
+			Ui::NameTextOptions());
+		moveBadge();
+	}
+	p.setFont(st::semiboldFont);
+	p.setPen(st::windowBoldFg);
+	const auto badgeWidth = _badge->widget()
+		? _badge->widget()->width()
+		: 0;
+	const auto exteraBadgeWidth = _exteraBadge->widget()
+		? _exteraBadge->widget()->width()
+		: 0;
+	const auto nameGap = badgeWidth ? st::semiboldFont->spacew : 0;
+	const auto exteraGap = exteraBadgeWidth
+		? st::infoVerifiedCheckPosition.x()
+		: 0;
+	const auto reserved = nameGap
+		+ badgeWidth
+		+ exteraGap
+		+ exteraBadgeWidth;
+	_name.drawLeftElided(
+		p,
+		st::mainMenuCoverNameLeft,
+		st::mainMenuCoverNameTop,
+		widthText - reserved,
+		width());
+}
+
+void MainMenu::initResetScaleButton() {
+	_controller->widget()->screenValue(
+	) | rpl::map([](not_null<QScreen*> screen) {
+		return rpl::single(
+			screen->availableGeometry()
+		) | rpl::then(
+			base::qt_signal_producer(
+				screen.get(),
+				&QScreen::availableGeometryChanged
+			)
+		);
+	}) | rpl::flatten_latest(
+	) | rpl::map([](QRect available) {
+		return (available.width() >= st::windowMinWidth)
+			&& (available.height() >= st::windowMinHeight);
+	}) | rpl::distinct_until_changed(
+	) | rpl::on_next([=](bool good) {
+		if (good) {
+			_resetScaleButton.destroy();
+		} else {
+			_resetScaleButton.create(this);
+			_resetScaleButton->addClickHandler([] {
+				cSetConfigScale(style::kScaleDefault);
+				Local::writeSettings();
+				Core::Restart();
+			});
+			_resetScaleButton->show();
+			updateControlsGeometry();
+		}
+	}, lifetime());
+}
+
+OthersUnreadState OtherAccountsUnreadStateCurrent(
+		not_null<Main::Account*> current) {
+	const auto &domain = Core::App().domain();
+	auto counter = 0;
+	auto allMuted = true;
+	for (const auto &[index, account] : domain.accounts()) {
+		if (account.get() == current) {
+			continue;
+		} else if (const auto session = account->maybeSession()) {
+			counter += session->data().unreadWithMentionsBadge();
+			if (!session->data().unreadWithMentionsBadgeMuted()) {
+				allMuted = false;
+			}
+		}
+	}
+	return {
+		.count = counter,
+		.allMuted = allMuted,
+	};
+}
+
+rpl::producer<OthersUnreadState> OtherAccountsUnreadState(
+		not_null<Main::Account*> current) {
+	return rpl::single(rpl::empty) | rpl::then(
+		Core::App().unreadBadgeChanges()
+	) | rpl::map([=] {
+		return OtherAccountsUnreadStateCurrent(current);
+	});
+}
+
+base::EventFilterResult MainMenu::redirectToInnerChecked(not_null<QEvent*> e) {
+	if (_insideEventRedirect) {
+		return base::EventFilterResult::Continue;
+	}
+	const auto weak = base::make_weak(this);
+	_insideEventRedirect = true;
+	QGuiApplication::sendEvent(_inner, e);
+	if (weak) {
+		_insideEventRedirect = false;
+	}
+	return base::EventFilterResult::Cancel;
+}
+
+void MainMenu::setupSwipe() {
+	const auto outer = _controller->widget()->body();
+	base::install_event_filter(this, outer, [=](not_null<QEvent*> e) {
+		const auto type = e->type();
+		if (type == QEvent::TouchBegin
+			|| type == QEvent::TouchUpdate
+			|| type == QEvent::TouchEnd
+			|| type == QEvent::TouchCancel) {
+			return redirectToInnerChecked(e);
+		} else if (type == QEvent::Wheel) {
+			const auto w = static_cast<QWheelEvent*>(e.get());
+			const auto d = Ui::ScrollDeltaF(w);
+			if (std::abs(d.x()) > std::abs(d.y())) {
+				return redirectToInnerChecked(e);
+			}
+		}
+		return base::EventFilterResult::Continue;
+	});
+	const auto handles = outer->testAttribute(Qt::WA_AcceptTouchEvents);
+	if (!handles) {
+		outer->setAttribute(Qt::WA_AcceptTouchEvents);
+		lifetime().add([=] {
+			outer->setAttribute(Qt::WA_AcceptTouchEvents, false);
+		});
+	}
+
+	auto update = [=](Ui::Controls::SwipeContextData data) {
+		if (data.translation < 0) {
+			if (!_swipeBackData.callback) {
+				_swipeBackData = Ui::Controls::SetupSwipeBack(
+					this,
+					[=]() -> std::pair<QColor, QColor> {
+						return {
+							st::historyForwardChooseBg->c,
+							st::historyForwardChooseFg->c,
+						};
+					});
+			}
+			_swipeBackData.callback(data);
+			return;
+		} else if (_swipeBackData.lifetime) {
+			_swipeBackData = {};
+		}
+	};
+
+	auto init = [=](Ui::Controls::SwipeHandlerInitData data) {
+		if (data.direction != Qt::LeftToRight) {
+			return Ui::Controls::SwipeHandlerFinishData();
+		}
+		if (_emojiStatusPanel && _emojiStatusPanel->hasFocus()) {
+			return Ui::Controls::SwipeHandlerFinishData();
+		}
+		return Ui::Controls::DefaultSwipeBackHandlerFinishData([=] {
+			closeLayer();
+		});
+	};
+
+	Ui::Controls::SetupSwipeHandler({
+		.widget = _inner,
+		.scroll = _scroll.data(),
+		.update = std::move(update),
+		.init = std::move(init),
+	});
+}
+
+} // namespace Window
