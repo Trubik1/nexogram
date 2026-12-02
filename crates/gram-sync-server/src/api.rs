@@ -51,6 +51,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health_handler))
         .route("/api/v1/sync", get(sync_handler))
         .route("/api/v1/push", post(push_handler))
+        .route(
+            "/api/v1/schedule-online",
+            get(list_scheduled_online_handler)
+                .post(create_scheduled_online_handler)
+                .delete(delete_scheduled_online_handler),
+        )
         .route("/ws/v1/stream", get(ws_handler))
         .with_state(state)
 }
@@ -133,6 +139,71 @@ async fn push_handler(
         inserted,
         skipped_duplicates,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateScheduleOnlineRequest {
+    execute_at_unix: i64,
+    #[serde(default = "default_duration_sec")]
+    duration_sec: i64,
+    #[serde(default)]
+    label: String,
+}
+
+fn default_duration_sec() -> i64 {
+    15
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteScheduleQuery {
+    id: i64,
+}
+
+async fn list_scheduled_online_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state.auth_token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let tasks = state
+        .db
+        .list_scheduled_online()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "tasks": tasks })))
+}
+
+async fn create_scheduled_online_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateScheduleOnlineRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state.auth_token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let task = state
+        .db
+        .add_scheduled_online(req.execute_at_unix, req.duration_sec, &req.label)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": true, "task": task })))
+}
+
+async fn delete_scheduled_online_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<DeleteScheduleQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state.auth_token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let deleted = state
+        .db
+        .delete_scheduled_online(q.id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": deleted })))
 }
 
 async fn ws_handler(
