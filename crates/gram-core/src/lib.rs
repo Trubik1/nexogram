@@ -37,7 +37,11 @@ impl GramSyncClient {
     pub fn health(&self) -> anyhow::Result<HealthResponse> {
         let url = format!("{}/health", self.base_url);
         self.rt.block_on(async {
-            let resp = self.http.get(&url).send().await?.error_for_status()?;
+            let mut req = self.http.get(&url);
+            if !self.auth_token.is_empty() {
+                req = req.bearer_auth(&self.auth_token);
+            }
+            let resp = req.send().await?.error_for_status()?;
             Ok(resp.json::<HealthResponse>().await?)
         })
     }
@@ -119,6 +123,56 @@ impl GramSyncClient {
             let resp = self
                 .http
                 .delete(&url)
+                .bearer_auth(&self.auth_token)
+                .send()
+                .await?
+                .error_for_status()?;
+            Ok(resp.json::<serde_json::Value>().await?)
+        })
+    }
+
+    pub fn track_user(&self, user_id: i64, label: &str) -> anyhow::Result<serde_json::Value> {
+        let url = format!("{}/api/v1/online-tracker", self.base_url);
+        let body = serde_json::json!({
+            "user_id": user_id,
+            "label": label,
+        });
+        self.rt.block_on(async {
+            let resp = self
+                .http
+                .post(&url)
+                .bearer_auth(&self.auth_token)
+                .json(&body)
+                .send()
+                .await?
+                .error_for_status()?;
+            Ok(resp.json::<serde_json::Value>().await?)
+        })
+    }
+
+    pub fn untrack_user(&self, user_id: i64) -> anyhow::Result<serde_json::Value> {
+        let url = format!("{}/api/v1/online-tracker?user_id={}", self.base_url, user_id);
+        self.rt.block_on(async {
+            let resp = self
+                .http
+                .delete(&url)
+                .bearer_auth(&self.auth_token)
+                .send()
+                .await?
+                .error_for_status()?;
+            Ok(resp.json::<serde_json::Value>().await?)
+        })
+    }
+
+    pub fn list_online_tracker(&self, user_id: Option<i64>) -> anyhow::Result<serde_json::Value> {
+        let url = match user_id {
+            Some(uid) => format!("{}/api/v1/online-tracker?user_id={}", self.base_url, uid),
+            None => format!("{}/api/v1/online-tracker", self.base_url),
+        };
+        self.rt.block_on(async {
+            let resp = self
+                .http
+                .get(&url)
                 .bearer_auth(&self.auth_token)
                 .send()
                 .await?
@@ -350,6 +404,58 @@ pub unsafe extern "C" fn gram_core_delete_scheduled_online_json(
     match client.delete_scheduled_online(id) {
         Ok(v) => to_c_string(v.to_string()),
         Err(err) => to_c_string(serde_json::json!({ "ok": false, "error": err.to_string() }).to_string()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gram_core_track_user_json(
+    client: *const GramSyncClient,
+    user_id: i64,
+    label: *const c_char,
+) -> *mut c_char {
+    if client.is_null() {
+        return to_c_string(r#"{"ok":false,"error":"client not initialized"}"#.to_string());
+    }
+    let client = &*client;
+    let label_str = if label.is_null() {
+        ""
+    } else {
+        CStr::from_ptr(label).to_str().unwrap_or("")
+    };
+    match client.track_user(user_id, label_str) {
+        Ok(v) => to_c_string(v.to_string()),
+        Err(err) => to_c_string(serde_json::json!({ "ok": false, "error": err.to_string() }).to_string()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gram_core_untrack_user_json(
+    client: *const GramSyncClient,
+    user_id: i64,
+) -> *mut c_char {
+    if client.is_null() {
+        return to_c_string(r#"{"ok":false,"error":"client not initialized"}"#.to_string());
+    }
+    let client = &*client;
+    match client.untrack_user(user_id) {
+        Ok(v) => to_c_string(v.to_string()),
+        Err(err) => to_c_string(serde_json::json!({ "ok": false, "error": err.to_string() }).to_string()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gram_core_list_online_tracker_json(
+    client: *const GramSyncClient,
+    user_id: i64,
+) -> *mut c_char {
+    if client.is_null() {
+        return to_c_string(r#"{"error":"client not initialized"}"#.to_string());
+    }
+    let client = &*client;
+    let uid = if user_id > 0 { Some(user_id) } else { None };
+    match client.list_online_tracker(uid) {
+        Ok(v) => to_c_string(v.to_string()),
+        Err(err) => to_c_string(serde_json::json!({ "error": err.to_string() }).to_string()),
     }
 }
 
