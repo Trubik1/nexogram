@@ -22,6 +22,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 tokio-stream = { version = "0.1", features = ["sync"] }
 grammers-client = "0.7"
 grammers-session = "0.7"
+grammers-tl-types = "0.7"
 
 [dev-dependencies]
 tower = "0.5"
