@@ -89,6 +89,8 @@ pub struct HealthResponse {
     pub version: String,
     pub tg_connected: bool,
     pub archived_count: i64,
+    #[serde(default)]
+    pub auth_ok: bool,
 }
 
 #[cfg(test)]
