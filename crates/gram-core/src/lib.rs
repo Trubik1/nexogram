@@ -1,8 +1,11 @@
 use gram_protocol::{HealthResponse, PushEventsRequest, PushEventsResponse, SyncResponse};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
+use std::path::Path;
 use std::ptr;
 use tokio::runtime::Runtime;
+
+mod db_merge;
 
 /// Thread-safe Rust sync client used by both Desktop (C++ FFI) and Android (JNI).
 pub struct GramSyncClient {
@@ -68,6 +71,59 @@ impl GramSyncClient {
                 .await?
                 .error_for_status()?;
             Ok(resp.json::<PushEventsResponse>().await?)
+        })
+    }
+
+    pub fn schedule_online(
+        &self,
+        execute_at_unix: i64,
+        duration_sec: i64,
+        label: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let url = format!("{}/api/v1/schedule-online", self.base_url);
+        let body = serde_json::json!({
+            "execute_at_unix": execute_at_unix,
+            "duration_sec": duration_sec,
+            "label": label,
+        });
+        self.rt.block_on(async {
+            let resp = self
+                .http
+                .post(&url)
+                .bearer_auth(&self.auth_token)
+                .json(&body)
+                .send()
+                .await?
+                .error_for_status()?;
+            Ok(resp.json::<serde_json::Value>().await?)
+        })
+    }
+
+    pub fn list_scheduled_online(&self) -> anyhow::Result<serde_json::Value> {
+        let url = format!("{}/api/v1/schedule-online", self.base_url);
+        self.rt.block_on(async {
+            let resp = self
+                .http
+                .get(&url)
+                .bearer_auth(&self.auth_token)
+                .send()
+                .await?
+                .error_for_status()?;
+            Ok(resp.json::<serde_json::Value>().await?)
+        })
+    }
+
+    pub fn delete_scheduled_online(&self, id: i64) -> anyhow::Result<serde_json::Value> {
+        let url = format!("{}/api/v1/schedule-online?id={}", self.base_url, id);
+        self.rt.block_on(async {
+            let resp = self
+                .http
+                .delete(&url)
+                .bearer_auth(&self.auth_token)
+                .send()
+                .await?
+                .error_for_status()?;
+            Ok(resp.json::<serde_json::Value>().await?)
         })
     }
 }
@@ -196,9 +252,111 @@ pub unsafe extern "C" fn gram_core_free_string(s: *mut c_char) {
     }
 }
 
+/// Inspects an external AyuGram `.db` or Nexogram `.json` backup and returns summary JSON.
+///
+/// # Safety
+/// `file_path` must be a valid null-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn gram_core_inspect_external_db(file_path: *const c_char) -> *mut c_char {
+    if file_path.is_null() {
+        return to_c_string(r#"{"ok":false,"error":"null path"}"#.to_string());
+    }
+    let Ok(raw_path) = CStr::from_ptr(file_path).to_str() else {
+        return to_c_string(r#"{"ok":false,"error":"invalid utf-8 path"}"#.to_string());
+    };
+    let info = db_merge::inspect_external_db(Path::new(raw_path));
+    match serde_json::to_string(&info) {
+        Ok(json) => to_c_string(json),
+        Err(err) => to_c_string(serde_json::json!({ "ok": false, "error": err.to_string() }).to_string()),
+    }
+}
+
+/// Extracts normalized deleted/edited records from an external `.db` or `.json` file as JSON.
+///
+/// # Safety
+/// `file_path` must be a valid null-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn gram_core_extract_external_events(file_path: *const c_char) -> *mut c_char {
+    if file_path.is_null() {
+        return to_c_string(r#"{"ok":false,"error":"null path"}"#.to_string());
+    }
+    let Ok(raw_path) = CStr::from_ptr(file_path).to_str() else {
+        return to_c_string(r#"{"ok":false,"error":"invalid utf-8 path"}"#.to_string());
+    };
+    let extracted = db_merge::extract_external_db(Path::new(raw_path));
+    match serde_json::to_string(&extracted) {
+        Ok(json) => to_c_string(json),
+        Err(err) => to_c_string(serde_json::json!({ "ok": false, "error": err.to_string() }).to_string()),
+    }
+}
+
+/// Schedules an online pulse on the 24/7 server at `execute_at_unix`.
+///
+/// # Safety
+/// `client` and `label` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn gram_core_schedule_online_json(
+    client: *const GramSyncClient,
+    execute_at_unix: i64,
+    duration_sec: i64,
+    label: *const c_char,
+) -> *mut c_char {
+    if client.is_null() {
+        return to_c_string(r#"{"ok":false,"error":"client not initialized"}"#.to_string());
+    }
+    let client = &*client;
+    let label_str = if label.is_null() {
+        ""
+    } else {
+        CStr::from_ptr(label).to_str().unwrap_or("")
+    };
+    match client.schedule_online(execute_at_unix, duration_sec, label_str) {
+        Ok(v) => to_c_string(v.to_string()),
+        Err(err) => to_c_string(serde_json::json!({ "ok": false, "error": err.to_string() }).to_string()),
+    }
+}
+
+/// Lists pending scheduled online tasks from the 24/7 server.
+///
+/// # Safety
+/// `client` must be a valid pointer.
+#[no_mangle]
+pub unsafe extern "C" fn gram_core_list_scheduled_online_json(
+    client: *const GramSyncClient,
+) -> *mut c_char {
+    if client.is_null() {
+        return to_c_string(r#"{"error":"client not initialized"}"#.to_string());
+    }
+    let client = &*client;
+    match client.list_scheduled_online() {
+        Ok(v) => to_c_string(v.to_string()),
+        Err(err) => to_c_string(serde_json::json!({ "error": err.to_string() }).to_string()),
+    }
+}
+
+/// Deletes/cancels a pending scheduled online task on the 24/7 server.
+///
+/// # Safety
+/// `client` must be a valid pointer.
+#[no_mangle]
+pub unsafe extern "C" fn gram_core_delete_scheduled_online_json(
+    client: *const GramSyncClient,
+    id: i64,
+) -> *mut c_char {
+    if client.is_null() {
+        return to_c_string(r#"{"ok":false,"error":"client not initialized"}"#.to_string());
+    }
+    let client = &*client;
+    match client.delete_scheduled_online(id) {
+        Ok(v) => to_c_string(v.to_string()),
+        Err(err) => to_c_string(serde_json::json!({ "ok": false, "error": err.to_string() }).to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
 
     #[test]
     fn ffi_client_lifecycle_and_null_safety() {
@@ -211,5 +369,54 @@ mod tests {
             gram_core_client_free(client);
             gram_core_free_string(ptr::null_mut());
         }
+    }
+
+    #[test]
+    fn inspect_and_extract_sqlite_and_json() {
+        let dir = std::env::temp_dir().join("nexogram_db_merge_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("phone1.db");
+        let _ = std::fs::remove_file(&db_path);
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE DeletedMessage (dialogId INTEGER, peerId INTEGER, fromId INTEGER, topicId INTEGER, messageId INTEGER, date INTEGER, editDate INTEGER, entityCreateDate INTEGER, text TEXT)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "CREATE TABLE EditedMessage (dialogId INTEGER, peerId INTEGER, fromId INTEGER, topicId INTEGER, messageId INTEGER, date INTEGER, editDate INTEGER, entityCreateDate INTEGER, text TEXT)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO DeletedMessage VALUES (1001, 1001, 42, 0, 55, 1700000000, 0, 1700000010, 'deleted from phone 1')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO EditedMessage VALUES (1001, 1001, 42, 0, 56, 1700000100, 1700000200, 1700000205, 'edited original')",
+            [],
+        ).unwrap();
+        drop(conn);
+
+        let insp = db_merge::inspect_external_db(&db_path);
+        assert!(insp.ok);
+        assert_eq!(insp.deleted_count, 1);
+        assert_eq!(insp.edited_count, 1);
+        assert_eq!(insp.unique_dialogs, 1);
+
+        let ext = db_merge::extract_external_db(&db_path);
+        assert!(ext.ok);
+        assert_eq!(ext.records.len(), 2);
+
+        let json_path = dir.join("phone2.json");
+        std::fs::write(
+            &json_path,
+            r#"{"deleted":[{"dialogId":2002,"messageId":77,"date":1700000300,"text":"from json"}],"edited":[]}"#,
+        ).unwrap();
+        let insp_json = db_merge::inspect_external_db(&json_path);
+        assert!(insp_json.ok);
+        assert_eq!(insp_json.deleted_count, 1);
+        assert_eq!(insp_json.edited_count, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
