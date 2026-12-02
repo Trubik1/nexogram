@@ -56,20 +56,6 @@ impl SyncDb {
 
         sqlx::query(
             r#"
-            CREATE TABLE IF NOT EXISTS scheduled_online_tasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                execute_at_unix INTEGER NOT NULL,
-                duration_sec INTEGER NOT NULL DEFAULT 15,
-                label TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL DEFAULT 'pending'
-            );
-            "#,
-        )
-        .execute(&self.pool)
-        .await?;
-
-        sqlx::query(
-            r#"
             CREATE TABLE IF NOT EXISTS archived_events (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 chat_id INTEGER NOT NULL,
@@ -92,12 +78,18 @@ impl SyncDb {
 
         sqlx::query(
             r#"
-            CREATE TABLE IF NOT EXISTS scheduled_online_tasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                execute_at_unix INTEGER NOT NULL,
-                duration_sec INTEGER NOT NULL DEFAULT 15,
-                label TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL DEFAULT 'pending'
+            CREATE INDEX IF NOT EXISTS idx_archived_events_seq
+            ON archived_events (seq);
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS tracked_users (
+                user_id INTEGER PRIMARY KEY,
+                label TEXT NOT NULL DEFAULT ''
             );
             "#,
         )
@@ -106,8 +98,12 @@ impl SyncDb {
 
         sqlx::query(
             r#"
-            CREATE INDEX IF NOT EXISTS idx_archived_events_seq
-            ON archived_events (seq);
+            CREATE TABLE IF NOT EXISTS user_status_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                observed_at_unix INTEGER NOT NULL
+            );
             "#,
         )
         .execute(&self.pool)
@@ -134,20 +130,6 @@ impl SyncDb {
             ),
             None => (None, None, None, None),
         };
-
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS scheduled_online_tasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                execute_at_unix INTEGER NOT NULL,
-                duration_sec INTEGER NOT NULL DEFAULT 15,
-                label TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL DEFAULT 'pending'
-            );
-            "#,
-        )
-        .execute(&self.pool)
-        .await?;
 
         sqlx::query(
             r#"
@@ -205,20 +187,6 @@ impl SyncDb {
         if old_text == new_text {
             return Ok(None);
         }
-
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS scheduled_online_tasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                execute_at_unix INTEGER NOT NULL,
-                duration_sec INTEGER NOT NULL DEFAULT 15,
-                label TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL DEFAULT 'pending'
-            );
-            "#,
-        )
-        .execute(&self.pool)
-        .await?;
 
         sqlx::query("UPDATE cached_messages SET text = ?1 WHERE chat_id = ?2 AND message_id = ?3")
             .bind(new_text)
@@ -542,7 +510,7 @@ impl SyncDb {
 
     pub async fn list_scheduled_online(&self) -> Result<Vec<ScheduledOnlineTask>> {
         let rows = sqlx::query(
-            "SELECT id, execute_at_unix, duration_sec, label, status FROM scheduled_online_tasks WHERE status = 'pending' ORDER BY execute_at_unix ASC LIMIT 50",
+            "SELECT id, execute_at_unix, duration_sec, label, status FROM scheduled_online_tasks ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END ASC, execute_at_unix DESC LIMIT 50",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -591,6 +559,115 @@ impl SyncDb {
         }
         Ok(tasks)
     }
+
+    pub async fn add_tracked_user(&self, user_id: i64, label: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO tracked_users (user_id, label) VALUES (?1, ?2) ON CONFLICT(user_id) DO UPDATE SET label = excluded.label",
+        )
+        .bind(user_id)
+        .bind(label)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn remove_tracked_user(&self, user_id: i64) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM tracked_users WHERE user_id = ?1")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn is_user_tracked(&self, user_id: i64) -> Result<bool> {
+        let row = sqlx::query("SELECT 1 FROM tracked_users WHERE user_id = ?1 LIMIT 1")
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.is_some())
+    }
+
+    pub async fn list_tracked_users(&self) -> Result<Vec<TrackedUser>> {
+        let rows = sqlx::query("SELECT user_id, label FROM tracked_users ORDER BY user_id ASC")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| TrackedUser {
+                user_id: r.get("user_id"),
+                label: r.get("label"),
+            })
+            .collect())
+    }
+
+    pub async fn record_user_status(
+        &self,
+        user_id: i64,
+        status: &str,
+        observed_at_unix: i64,
+    ) -> Result<UserStatusEvent> {
+        let res = sqlx::query(
+            "INSERT INTO user_status_events (user_id, status, observed_at_unix) VALUES (?1, ?2, ?3)",
+        )
+        .bind(user_id)
+        .bind(status)
+        .bind(observed_at_unix)
+        .execute(&self.pool)
+        .await?;
+        Ok(UserStatusEvent {
+            id: res.last_insert_rowid(),
+            user_id,
+            status: status.to_string(),
+            observed_at_unix,
+        })
+    }
+
+    pub async fn list_user_status_events(
+        &self,
+        user_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<UserStatusEvent>> {
+        let lim = limit.clamp(1, 200);
+        let rows = if let Some(uid) = user_id {
+            sqlx::query(
+                "SELECT id, user_id, status, observed_at_unix FROM user_status_events WHERE user_id = ?1 ORDER BY id DESC LIMIT ?2",
+            )
+            .bind(uid)
+            .bind(lim)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT id, user_id, status, observed_at_unix FROM user_status_events ORDER BY id DESC LIMIT ?1",
+            )
+            .bind(lim)
+            .fetch_all(&self.pool)
+            .await?
+        };
+        Ok(rows
+            .into_iter()
+            .map(|r| UserStatusEvent {
+                id: r.get("id"),
+                user_id: r.get("user_id"),
+                status: r.get("status"),
+                observed_at_unix: r.get("observed_at_unix"),
+            })
+            .collect())
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TrackedUser {
+    pub user_id: i64,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct UserStatusEvent {
+    pub id: i64,
+    pub user_id: i64,
+    pub status: String,
+    pub observed_at_unix: i64,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
