@@ -23,6 +23,20 @@ impl SyncDb {
     async fn migrate(&self) -> Result<()> {
         sqlx::query(
             r#"
+            CREATE TABLE IF NOT EXISTS scheduled_online_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                execute_at_unix INTEGER NOT NULL,
+                duration_sec INTEGER NOT NULL DEFAULT 15,
+                label TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending'
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
             CREATE TABLE IF NOT EXISTS cached_messages (
                 chat_id INTEGER NOT NULL,
                 message_id INTEGER NOT NULL,
@@ -34,6 +48,20 @@ impl SyncDb {
                 file_name TEXT,
                 message_date TEXT NOT NULL,
                 PRIMARY KEY (chat_id, message_id)
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS scheduled_online_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                execute_at_unix INTEGER NOT NULL,
+                duration_sec INTEGER NOT NULL DEFAULT 15,
+                label TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending'
             );
             "#,
         )
@@ -56,6 +84,20 @@ impl SyncDb {
                 file_name TEXT,
                 message_date TEXT NOT NULL,
                 observed_at TEXT NOT NULL
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS scheduled_online_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                execute_at_unix INTEGER NOT NULL,
+                duration_sec INTEGER NOT NULL DEFAULT 15,
+                label TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending'
             );
             "#,
         )
@@ -92,6 +134,20 @@ impl SyncDb {
             ),
             None => (None, None, None, None),
         };
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS scheduled_online_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                execute_at_unix INTEGER NOT NULL,
+                duration_sec INTEGER NOT NULL DEFAULT 15,
+                label TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending'
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
 
         sqlx::query(
             r#"
@@ -150,6 +206,20 @@ impl SyncDb {
             return Ok(None);
         }
 
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS scheduled_online_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                execute_at_unix INTEGER NOT NULL,
+                duration_sec INTEGER NOT NULL DEFAULT 15,
+                label TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending'
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
         sqlx::query("UPDATE cached_messages SET text = ?1 WHERE chat_id = ?2 AND message_id = ?3")
             .bind(new_text)
             .bind(chat_id)
@@ -198,6 +268,20 @@ impl SyncDb {
         let row = match chat_id {
             Some(cid) => {
                 sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS scheduled_online_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                execute_at_unix INTEGER NOT NULL,
+                duration_sec INTEGER NOT NULL DEFAULT 15,
+                label TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending'
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
                     "SELECT chat_id, sender_id, text, vault_chat_id, vault_message_id, media_kind, file_name, message_date FROM cached_messages WHERE chat_id = ?1 AND message_id = ?2",
                 )
                 .bind(cid)
@@ -207,6 +291,20 @@ impl SyncDb {
             }
             None => {
                 sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS scheduled_online_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                execute_at_unix INTEGER NOT NULL,
+                duration_sec INTEGER NOT NULL DEFAULT 15,
+                label TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending'
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
                     "SELECT chat_id, sender_id, text, vault_chat_id, vault_message_id, media_kind, file_name, message_date FROM cached_messages WHERE message_id = ?1 LIMIT 1",
                 )
                 .bind(message_id)
@@ -416,4 +514,90 @@ impl SyncDb {
             observed_at,
         }))
     }
+
+    pub async fn add_scheduled_online(
+        &self,
+        execute_at_unix: i64,
+        duration_sec: i64,
+        label: &str,
+    ) -> Result<ScheduledOnlineTask> {
+        let dur = duration_sec.clamp(3, 600);
+        let res = sqlx::query(
+            "INSERT INTO scheduled_online_tasks (execute_at_unix, duration_sec, label, status) VALUES (?1, ?2, ?3, 'pending')",
+        )
+        .bind(execute_at_unix)
+        .bind(dur)
+        .bind(label)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(ScheduledOnlineTask {
+            id: res.last_insert_rowid(),
+            execute_at_unix,
+            duration_sec: dur,
+            label: label.to_string(),
+            status: "pending".to_string(),
+        })
+    }
+
+    pub async fn list_scheduled_online(&self) -> Result<Vec<ScheduledOnlineTask>> {
+        let rows = sqlx::query(
+            "SELECT id, execute_at_unix, duration_sec, label, status FROM scheduled_online_tasks WHERE status = 'pending' ORDER BY execute_at_unix ASC LIMIT 50",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| ScheduledOnlineTask {
+                id: r.get("id"),
+                execute_at_unix: r.get("execute_at_unix"),
+                duration_sec: r.get("duration_sec"),
+                label: r.get("label"),
+                status: r.get("status"),
+            })
+            .collect())
+    }
+
+    pub async fn delete_scheduled_online(&self, id: i64) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM scheduled_online_tasks WHERE id = ?1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn claim_due_online_tasks(&self, now_unix: i64) -> Result<Vec<ScheduledOnlineTask>> {
+        let rows = sqlx::query(
+            "SELECT id, execute_at_unix, duration_sec, label, status FROM scheduled_online_tasks WHERE status = 'pending' AND execute_at_unix <= ?1 ORDER BY execute_at_unix ASC",
+        )
+        .bind(now_unix)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut tasks = Vec::with_capacity(rows.len());
+        for r in rows {
+            let id: i64 = r.get("id");
+            sqlx::query("UPDATE scheduled_online_tasks SET status = 'done' WHERE id = ?1")
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+            tasks.push(ScheduledOnlineTask {
+                id,
+                execute_at_unix: r.get("execute_at_unix"),
+                duration_sec: r.get("duration_sec"),
+                label: r.get("label"),
+                status: "done".to_string(),
+            });
+        }
+        Ok(tasks)
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ScheduledOnlineTask {
+    pub id: i64,
+    pub execute_at_unix: i64,
+    pub duration_sec: i64,
+    pub label: String,
+    pub status: String,
 }
