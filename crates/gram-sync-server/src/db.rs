@@ -261,20 +261,6 @@ impl SyncDb {
         let row = match chat_id {
             Some(cid) => {
                 sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS scheduled_online_tasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                execute_at_unix INTEGER NOT NULL,
-                duration_sec INTEGER NOT NULL DEFAULT 15,
-                label TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL DEFAULT 'pending'
-            );
-            "#,
-        )
-        .execute(&self.pool)
-        .await?;
-
-        sqlx::query(
                     "SELECT chat_id, sender_id, text, vault_chat_id, vault_message_id, media_kind, file_name, message_date FROM cached_messages WHERE chat_id = ?1 AND message_id = ?2",
                 )
                 .bind(cid)
@@ -284,20 +270,6 @@ impl SyncDb {
             }
             None => {
                 sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS scheduled_online_tasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                execute_at_unix INTEGER NOT NULL,
-                duration_sec INTEGER NOT NULL DEFAULT 15,
-                label TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL DEFAULT 'pending'
-            );
-            "#,
-        )
-        .execute(&self.pool)
-        .await?;
-
-        sqlx::query(
                     "SELECT chat_id, sender_id, text, vault_chat_id, vault_message_id, media_kind, file_name, message_date FROM cached_messages WHERE message_id = ?1 LIMIT 1",
                 )
                 .bind(message_id)
