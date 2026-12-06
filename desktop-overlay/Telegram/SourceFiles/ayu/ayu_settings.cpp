@@ -491,6 +491,61 @@ void AyuSettings::removeDeletedExcludedPeer(int64 id) {
 	}
 }
 
+void AyuSettings::addLockedPeer(int64 id) {
+	if (_lockedPeerIds.insert(id).second) {
+		save();
+		_chatLockChanges.fire({});
+	}
+}
+
+void AyuSettings::removeLockedPeer(int64 id) {
+	if (_lockedPeerIds.erase(id) > 0) {
+		save();
+		_chatLockChanges.fire({});
+	}
+}
+
+void AyuSettings::toggleLockedPeer(int64 id) {
+	if (_lockedPeerIds.contains(id)) {
+		_lockedPeerIds.erase(id);
+	} else {
+		_lockedPeerIds.insert(id);
+	}
+	save();
+	_chatLockChanges.fire({});
+}
+
+void AyuSettings::setChatLockHashes(const QString &passwordHash, const QString &recoveryHash) {
+	_chatLockHash = passwordHash;
+	_chatLockRecoveryHash = recoveryHash;
+	_chatLockUnlocked = true;
+	save();
+	_chatLockChanges.fire({});
+}
+
+void AyuSettings::clearChatLock() {
+	_chatLockHash.clear();
+	_chatLockRecoveryHash.clear();
+	_lockedPeerIds.clear();
+	_lockArchive = false;
+	_chatLockUnlocked = false;
+	save();
+	_chatLockChanges.fire({});
+}
+
+void AyuSettings::setLockArchive(bool val) {
+	if (_lockArchive.current() == val) return;
+	_lockArchive = val;
+	save();
+	_chatLockChanges.fire({});
+}
+
+void AyuSettings::setChatLockUnlocked(bool unlocked) {
+	if (_chatLockUnlocked == unlocked) return;
+	_chatLockUnlocked = unlocked;
+	_chatLockChanges.fire({});
+}
+
 void AyuSettings::validate() {
 	AyuSettings defaults;
 	auto modified = false;
@@ -1105,6 +1160,25 @@ void AyuSettings::setStreamerMode(bool val) {
 	save();
 }
 
+void AyuSettings::setAutoCapitalize(bool val) {
+	if (_autoCapitalize.current() == val) return;
+	_autoCapitalize = val;
+	save();
+}
+
+void AyuSettings::setLiquidGlassCompose(bool val) {
+	if (_liquidGlassCompose.current() == val) return;
+	_liquidGlassCompose = val;
+	repaintApp();
+	save();
+}
+
+void AyuSettings::setBypassNoForwards(bool val) {
+	if (_bypassNoForwards.current() == val) return;
+	_bypassNoForwards = val;
+	save();
+}
+
 void to_json(nlohmann::json &j, const AyuSettings &s) {
 	auto ghostAccounts = nlohmann::json::object();
 	for (const auto &[key, value] : s._ghostAccounts) {
@@ -1206,6 +1280,13 @@ void to_json(nlohmann::json &j, const AyuSettings &s) {
 		{"avatarCorners", s._avatarCorners.current()},
 		{"singleCornerRadius", s._singleCornerRadius.current()},
 		{"streamerMode", s._streamerMode.current()},
+		{"autoCapitalize", s._autoCapitalize.current()},
+		{"liquidGlassCompose", s._liquidGlassCompose.current()},
+		{"bypassNoForwards", s._bypassNoForwards.current()},
+		{"lockedPeerIds", s._lockedPeerIds},
+		{"chatLockHash", s._chatLockHash},
+		{"chatLockRecoveryHash", s._chatLockRecoveryHash},
+		{"lockArchive", s._lockArchive.current()},
 		{"messageShotSettings", s._messageShotSettings}
 	};
 }
@@ -1315,6 +1396,13 @@ void from_json(const nlohmann::json &j, AyuSettings &s) {
 	s._avatarCorners = j.value("avatarCorners", defaults._avatarCorners.current());
 	s._singleCornerRadius = j.value("singleCornerRadius", defaults._singleCornerRadius.current());
 	s._streamerMode = j.value("streamerMode", defaults._streamerMode.current());
+	s._autoCapitalize = j.value("autoCapitalize", defaults._autoCapitalize.current());
+	s._liquidGlassCompose = j.value("liquidGlassCompose", defaults._liquidGlassCompose.current());
+	s._bypassNoForwards = j.value("bypassNoForwards", defaults._bypassNoForwards.current());
+	s._lockedPeerIds = j.value("lockedPeerIds", defaults._lockedPeerIds);
+	s._chatLockHash = j.value("chatLockHash", defaults._chatLockHash);
+	s._chatLockRecoveryHash = j.value("chatLockRecoveryHash", defaults._chatLockRecoveryHash);
+	s._lockArchive = j.value("lockArchive", defaults._lockArchive.current());
 
 	if (j.contains("messageShotSettings") && j["messageShotSettings"].is_object()) {
 		j["messageShotSettings"].get_to(s._messageShotSettings);

@@ -61,13 +61,13 @@ async fn main() -> Result<()> {
         });
     }
 
-    let state = AppState {
+    let state = AppState::new(
         db,
-        auth_token: cfg.sync_auth_token.clone(),
+        cfg.sync_auth_token.clone(),
         tg_connected,
         tx,
         status_tx,
-    };
+    );
 
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(&cfg.bind_addr).await?;

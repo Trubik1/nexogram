@@ -1,11 +1,13 @@
-use crate::db::SyncDb;
+use crate::db::{ChatSummary, SyncDb};
 use axum::{
+    body::Body,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Query, State,
+        Path, Query, State,
     },
-    http::{HeaderMap, StatusCode},
-    response::{Html, IntoResponse},
+    http::{header, HeaderMap, HeaderValue, Request, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -13,12 +15,73 @@ use gram_protocol::{
     ArchivedMessageEvent, HealthResponse, PushEventsRequest, PushEventsResponse, SyncResponse,
 };
 use serde::Deserialize;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+use std::{
+    collections::{hash_map::RandomState, HashMap, HashSet},
+    hash::BuildHasher,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
 use tokio::sync::broadcast;
+
+#[derive(Clone)]
+pub struct RateLimiter {
+    entries: Arc<Mutex<HashMap<String, FailEntry>>>,
+}
+
+struct FailEntry {
+    failures: u32,
+    blocked_until: Option<Instant>,
+}
+
+impl RateLimiter {
+    pub fn new() -> Self {
+        Self {
+            entries: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn is_blocked(&self, ip: &str) -> bool {
+        let Ok(mut map) = self.entries.lock() else {
+            return false;
+        };
+        if let Some(entry) = map.get_mut(ip) {
+            if let Some(until) = entry.blocked_until {
+                if Instant::now() < until {
+                    return true;
+                }
+                entry.blocked_until = None;
+                entry.failures = 0;
+            }
+        }
+        false
+    }
+
+    pub fn record_failure(&self, ip: &str) -> bool {
+        let Ok(mut map) = self.entries.lock() else {
+            return false;
+        };
+        let entry = map.entry(ip.to_string()).or_insert(FailEntry {
+            failures: 0,
+            blocked_until: None,
+        });
+        entry.failures += 1;
+        if entry.failures >= 5 {
+            entry.blocked_until = Some(Instant::now() + Duration::from_secs(15 * 60));
+            return true;
+        }
+        false
+    }
+
+    pub fn reset(&self, ip: &str) {
+        if let Ok(mut map) = self.entries.lock() {
+            map.remove(ip);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -27,6 +90,54 @@ pub struct AppState {
     pub tg_connected: Arc<AtomicBool>,
     pub tx: broadcast::Sender<ArchivedMessageEvent>,
     pub status_tx: broadcast::Sender<crate::db::UserStatusEvent>,
+    pub sessions: Arc<Mutex<HashSet<String>>>,
+    pub rate_limiter: RateLimiter,
+    pub seq_counter: Arc<AtomicU64>,
+}
+
+impl AppState {
+    pub fn new(
+        db: SyncDb,
+        auth_token: String,
+        tg_connected: Arc<AtomicBool>,
+        tx: broadcast::Sender<ArchivedMessageEvent>,
+        status_tx: broadcast::Sender<crate::db::UserStatusEvent>,
+    ) -> Self {
+        Self {
+            db,
+            auth_token,
+            tg_connected,
+            tx,
+            status_tx,
+            sessions: Arc::new(Mutex::new(HashSet::new())),
+            rate_limiter: RateLimiter::new(),
+            seq_counter: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    fn create_session(&self) -> String {
+        let n = self.seq_counter.fetch_add(1, Ordering::Relaxed);
+        let h1 = RandomState::new().hash_one(n);
+        let h2 = RandomState::new().hash_one(n ^ 0x9e37_79b9_7f4a_7c15);
+        let sid = format!("{h1:016x}{h2:016x}");
+        if let Ok(mut s) = self.sessions.lock() {
+            s.insert(sid.clone());
+        }
+        sid
+    }
+
+    fn has_session(&self, sid: &str) -> bool {
+        let Ok(s) = self.sessions.lock() else {
+            return false;
+        };
+        s.iter().any(|existing| bool::from(existing.as_bytes().ct_eq(sid.as_bytes())))
+    }
+
+    fn remove_session(&self, sid: &str) {
+        if let Ok(mut s) = self.sessions.lock() {
+            s.remove(sid);
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -42,16 +153,38 @@ fn default_limit() -> i64 {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct WsQuery {
-    pub token: Option<String>,
+pub struct LoginRequest {
+    pub token: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExcludedChatRequest {
+    pub chat_id: i64,
+    #[serde(default)]
+    pub purge: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExcludedChatQuery {
+    pub chat_id: i64,
 }
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(dashboard_handler))
         .route("/health", get(health_handler))
+        .route("/api/v1/auth/login", post(login_handler))
+        .route("/api/v1/auth/logout", post(logout_handler))
         .route("/api/v1/sync", get(sync_handler))
         .route("/api/v1/push", post(push_handler))
+        .route("/api/v1/chats", get(list_chats_handler))
+        .route("/api/v1/chats/:id/avatar", get(chat_avatar_handler))
+        .route(
+            "/api/v1/excluded-chats",
+            get(list_excluded_chats_handler)
+                .post(add_excluded_chat_handler)
+                .delete(remove_excluded_chat_handler),
+        )
         .route(
             "/api/v1/schedule-online",
             get(list_scheduled_online_handler)
@@ -66,39 +199,261 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/ws/v1/stream", get(ws_handler))
         .route("/ws/v1/status-stream", get(ws_status_handler))
+        .layer(middleware::from_fn_with_state(state.clone(), security_middleware))
         .with_state(state)
+}
+
+fn extract_client_ip(headers: &HeaderMap) -> String {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+            return first.to_string();
+        }
+    }
+    if let Some(real) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        let trimmed = real.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "local".to_string()
+}
+
+async fn security_middleware(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let ip = extract_client_ip(req.headers());
+    if (path.starts_with("/api/") || path.starts_with("/ws/")) && state.rate_limiter.is_blocked(&ip) {
+        let mut resp = (StatusCode::TOO_MANY_REQUESTS, "Too many failed attempts").into_response();
+        attach_security_headers(&mut resp);
+        return resp;
+    }
+
+    let mut resp = next.run(req).await;
+    if (path.starts_with("/api/") || path.starts_with("/ws/")) && resp.status() == StatusCode::UNAUTHORIZED {
+        if state.rate_limiter.record_failure(&ip) {
+            *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+        }
+    }
+    attach_security_headers(&mut resp);
+    resp
+}
+
+fn attach_security_headers(resp: &mut Response) {
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; frame-ancestors 'none';",
+        ),
+    );
 }
 
 async fn dashboard_handler() -> Html<&'static str> {
     Html(DASHBOARD_HTML)
 }
 
-fn is_authorized(headers: &HeaderMap, expected: &str) -> bool {
-    let Some(raw) = headers.get(axum::http::header::AUTHORIZATION) else {
-        return false;
-    };
-    let Ok(val) = raw.to_str() else {
-        return false;
-    };
-    let Some(token) = val.strip_prefix("Bearer ") else {
-        return false;
-    };
-    token.as_bytes().ct_eq(expected.as_bytes()).into()
+fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let trimmed = part.trim();
+        if let Some(val) = trimmed.strip_prefix(name).and_then(|s| s.strip_prefix('=')) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn is_authorized(headers: &HeaderMap, state: &AppState) -> bool {
+    if let Some(raw) = headers.get(header::AUTHORIZATION) {
+        if let Ok(val) = raw.to_str() {
+            if let Some(token) = val.strip_prefix("Bearer ") {
+                if bool::from(token.as_bytes().ct_eq(state.auth_token.as_bytes())) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(sid) = extract_cookie(headers, "nexogram_session") {
+        if state.has_session(sid) {
+            return true;
+        }
+    }
+    false
+}
+
+async fn login_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<LoginRequest>,
+) -> Result<Response, StatusCode> {
+    if !bool::from(body.token.as_bytes().ct_eq(state.auth_token.as_bytes())) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let ip = extract_client_ip(&headers);
+    state.rate_limiter.reset(&ip);
+    let sid = state.create_session();
+    let is_https = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("https"))
+        .unwrap_or(false);
+    let secure_attr = if is_https { "; Secure" } else { "" };
+    let cookie = format!(
+        "nexogram_session={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800{secure_attr}"
+    );
+    let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    Ok(resp)
+}
+
+async fn logout_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(sid) = extract_cookie(&headers, "nexogram_session") {
+        state.remove_session(sid);
+    }
+    let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static("nexogram_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),
+    );
+    resp
 }
 
 async fn health_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
+    let auth_ok = is_authorized(&headers, &state);
+    if !auth_ok {
+        return Json(HealthResponse {
+            status: "ok".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            tg_connected: false,
+            archived_count: 0,
+            auth_ok: false,
+        });
+    }
     let archived_count = state.db.count_archived().await.unwrap_or(0);
-    let auth_ok = is_authorized(&headers, &state.auth_token);
     Json(HealthResponse {
         status: "ok".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         tg_connected: state.tg_connected.load(Ordering::Relaxed),
         archived_count,
-        auth_ok,
+        auth_ok: true,
     })
+}
+
+async fn list_chats_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ChatSummary>>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let chats = state
+        .db
+        .list_chat_summaries()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(chats))
+}
+
+async fn chat_avatar_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(chat_id): Path<i64>,
+) -> Result<Response, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let Some(bytes) = state
+        .db
+        .get_chat_avatar(chat_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let mut resp = Response::new(Body::from(bytes));
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
+    Ok(resp)
+}
+
+async fn list_excluded_chats_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let chat_ids = state
+        .db
+        .list_excluded_chats()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "chat_ids": chat_ids })))
+}
+
+async fn add_excluded_chat_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ExcludedChatRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    state
+        .db
+        .set_chat_excluded(body.chat_id, true)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let purged = if body.purge {
+        state
+            .db
+            .purge_chat_events(body.chat_id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    } else {
+        0
+    };
+    Ok(Json(serde_json::json!({ "ok": true, "purged": purged })))
+}
+
+async fn remove_excluded_chat_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ExcludedChatQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    state
+        .db
+        .set_chat_excluded(q.chat_id, false)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 async fn sync_handler(
@@ -106,7 +461,7 @@ async fn sync_handler(
     headers: HeaderMap,
     Query(query): Query<SyncQuery>,
 ) -> Result<Json<SyncResponse>, StatusCode> {
-    if !is_authorized(&headers, &state.auth_token) {
+    if !is_authorized(&headers, &state) {
         return Err(StatusCode::UNAUTHORIZED);
     }
 
@@ -130,7 +485,7 @@ async fn push_handler(
     headers: HeaderMap,
     Json(payload): Json<PushEventsRequest>,
 ) -> Result<Json<PushEventsResponse>, StatusCode> {
-    if !is_authorized(&headers, &state.auth_token) {
+    if !is_authorized(&headers, &state) {
         return Err(StatusCode::UNAUTHORIZED);
     }
 
@@ -176,7 +531,7 @@ async fn list_scheduled_online_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    if !is_authorized(&headers, &state.auth_token) {
+    if !is_authorized(&headers, &state) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let tasks = state
@@ -192,7 +547,7 @@ async fn create_scheduled_online_handler(
     headers: HeaderMap,
     Json(req): Json<CreateScheduleOnlineRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    if !is_authorized(&headers, &state.auth_token) {
+    if !is_authorized(&headers, &state) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let task = state
@@ -208,7 +563,7 @@ async fn delete_scheduled_online_handler(
     headers: HeaderMap,
     Query(q): Query<DeleteScheduleQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    if !is_authorized(&headers, &state.auth_token) {
+    if !is_authorized(&headers, &state) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let deleted = state
@@ -247,7 +602,7 @@ async fn list_online_tracker_handler(
     headers: HeaderMap,
     Query(q): Query<TrackerQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    if !is_authorized(&headers, &state.auth_token) {
+    if !is_authorized(&headers, &state) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let tracked = state
@@ -268,7 +623,7 @@ async fn track_user_handler(
     headers: HeaderMap,
     Json(req): Json<TrackUserRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    if !is_authorized(&headers, &state.auth_token) {
+    if !is_authorized(&headers, &state) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     state
@@ -284,7 +639,7 @@ async fn untrack_user_handler(
     headers: HeaderMap,
     Query(q): Query<UntrackQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    if !is_authorized(&headers, &state.auth_token) {
+    if !is_authorized(&headers, &state) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let ok = state
@@ -298,17 +653,9 @@ async fn untrack_user_handler(
 async fn ws_status_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let header_ok = is_authorized(&headers, &state.auth_token);
-    let query_ok = query
-        .token
-        .as_deref()
-        .map(|t| bool::from(t.as_bytes().ct_eq(state.auth_token.as_bytes())))
-        .unwrap_or(false);
-
-    if !header_ok && !query_ok {
+    if !is_authorized(&headers, &state) {
         return Err(StatusCode::UNAUTHORIZED);
     }
 
@@ -327,16 +674,9 @@ async fn ws_status_handler(
 async fn ws_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let query_ok = query
-        .token
-        .as_deref()
-        .map(|t| bool::from(t.as_bytes().ct_eq(state.auth_token.as_bytes())))
-        .unwrap_or(false);
-
-    if !is_authorized(&headers, &state.auth_token) && !query_ok {
+    if !is_authorized(&headers, &state) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(ws.on_upgrade(move |socket| handle_ws_client(socket, state)))
@@ -354,102 +694,543 @@ async fn handle_ws_client(mut socket: WebSocket, state: AppState) {
     }
 }
 
-const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
+const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Nexogram Sync Server — Live Monitor</title>
+<title>Nexogram 24/7 Cloud</title>
 <style>
-  :root { color-scheme: dark; }
-  body { font-family: system-ui, -apple-system, sans-serif; background: #0f1117; color: #e6edf3; margin: 0; padding: 24px; }
-  .wrap { max-width: 860px; margin: 0 auto; }
-  .card { background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 18px; margin-bottom: 16px; }
-  .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
-  input { flex: 1; min-width: 220px; padding: 10px 12px; border-radius: 8px; border: 1px solid #30363d; background: #0d1117; color: #fff; }
-  button { padding: 10px 16px; border-radius: 8px; border: 0; background: #2f81f7; color: #fff; font-weight: 600; cursor: pointer; }
-  .pill { padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #21262d; }
-  .ok { background: #1f6feb33; color: #58a6ff; }
-  .del { color: #ff7b72; font-weight: 700; }
-  .edit { color: #d29922; font-weight: 700; }
-  .ev { border-top: 1px solid #21262d; padding: 12px 0; }
-  .meta { font-size: 12px; color: #8b949e; margin-bottom: 4px; }
+  :root {
+    color-scheme: dark;
+    --bg: #0B0E14;
+    --glass: rgba(255, 255, 255, 0.05);
+    --glass-strong: rgba(255, 255, 255, 0.08);
+    --border: rgba(255, 255, 255, 0.10);
+    --accent: #0088FF;
+    --accent-soft: rgba(0, 136, 255, 0.18);
+    --green: #30D158;
+    --red: #FF453A;
+    --amber: #FF9F0A;
+    --text: #F1F5F9;
+    --muted: #8E9BAE;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden;
+  }
+  body::before {
+    content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 0;
+    background:
+      radial-gradient(600px circle at 15% 15%, rgba(0, 136, 255, 0.14), transparent 60%),
+      radial-gradient(500px circle at 85% 85%, rgba(94, 92, 230, 0.12), transparent 60%);
+  }
+  .hidden { display: none !important; }
+  .login-wrap {
+    position: relative; z-index: 2; height: 100%; display: flex;
+    align-items: center; justify-content: center; padding: 20px;
+  }
+  .login-card {
+    width: 100%; max-width: 400px; padding: 32px; border-radius: 24px;
+    background: rgba(20, 24, 34, 0.85); backdrop-filter: blur(24px);
+    border: 1px solid var(--border); box-shadow: 0 24px 64px rgba(0,0,0,0.5);
+    display: flex; flex-direction: column; gap: 16px; text-align: center;
+  }
+  .login-logo { width: 64px; height: 64px; margin: 0 auto; }
+  .login-card h1 { margin: 0; font-size: 22px; font-weight: 700; }
+  .login-card p { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.5; }
+  input, button { font-family: inherit; }
+  .input {
+    width: 100%; padding: 12px 14px; border-radius: 14px; border: 1px solid var(--border);
+    background: rgba(255,255,255,0.06); color: #fff; font-size: 14px; outline: none;
+  }
+  .input:focus { border-color: var(--accent); }
+  .btn {
+    padding: 11px 16px; border-radius: 14px; border: 0; background: var(--accent);
+    color: #fff; font-weight: 600; font-size: 14px; cursor: pointer; transition: opacity .15s;
+  }
+  .btn:hover { opacity: 0.9; }
+  .btn-ghost {
+    padding: 8px 14px; border-radius: 12px; border: 1px solid var(--border);
+    background: var(--glass); color: var(--text); font-weight: 600; font-size: 13px; cursor: pointer;
+  }
+  .btn-ghost:hover { background: var(--glass-strong); }
+  .btn-danger {
+    padding: 8px 14px; border-radius: 12px; border: 1px solid rgba(255, 69, 58, 0.35);
+    background: rgba(255, 69, 58, 0.14); color: #FF6961; font-weight: 600; font-size: 13px; cursor: pointer;
+  }
+  .btn-ok {
+    padding: 8px 14px; border-radius: 12px; border: 1px solid rgba(48, 209, 88, 0.35);
+    background: rgba(48, 209, 88, 0.14); color: #30D158; font-weight: 600; font-size: 13px; cursor: pointer;
+  }
+  .app {
+    position: relative; z-index: 1; height: 100%; display: flex; flex-direction: column;
+    padding: 14px; gap: 12px;
+  }
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 10px 16px; border-radius: 18px; background: var(--glass);
+    backdrop-filter: blur(20px); border: 1px solid var(--border); flex-shrink: 0;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+  .tabs { display: flex; gap: 6px; }
+  .tab {
+    padding: 7px 14px; border-radius: 12px; border: 0; background: transparent;
+    color: var(--muted); font-weight: 600; font-size: 13px; cursor: pointer;
+  }
+  .tab.active { background: var(--accent-soft); color: #64B5FF; }
+  .status-row { display: flex; align-items: center; gap: 8px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px;
+    border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--glass-strong);
+    border: 1px solid var(--border);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.on { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .workspace {
+    flex: 1; min-height: 0; display: flex; gap: 12px;
+  }
+  .sidebar {
+    width: 340px; flex-shrink: 0; display: flex; flex-direction: column; gap: 10px;
+    padding: 12px; border-radius: 20px; background: var(--glass);
+    backdrop-filter: blur(20px); border: 1px solid var(--border); min-height: 0;
+  }
+  .filter-row { display: flex; gap: 6px; }
+  .chip {
+    flex: 1; padding: 6px 10px; border-radius: 10px; border: 1px solid var(--border);
+    background: transparent; color: var(--muted); font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .chip.active { background: var(--accent-soft); border-color: rgba(0,136,255,0.4); color: #64B5FF; }
+  .chat-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+  .chat-item {
+    display: flex; align-items: center; gap: 11px; padding: 10px; border-radius: 14px;
+    cursor: pointer; transition: background .12s; border: 1px solid transparent;
+  }
+  .chat-item:hover { background: rgba(255,255,255,0.05); }
+  .chat-item.active { background: var(--accent-soft); border-color: rgba(0,136,255,0.35); }
+  .avatar {
+    width: 44px; height: 44px; border-radius: 50%; flex-shrink: 0; object-fit: cover;
+    display: flex; align-items: center; justify-content: center; font-weight: 700;
+    font-size: 16px; color: #fff; background: linear-gradient(135deg, #0088FF, #5E5CE6);
+    overflow: hidden;
+  }
+  .avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .chat-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+  .chat-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .chat-name { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chat-time { font-size: 11px; color: var(--muted); flex-shrink: 0; }
+  .chat-sub { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .badge-excl {
+    padding: 2px 6px; border-radius: 6px; background: rgba(255,69,58,0.18);
+    color: #FF6961; font-size: 10px; font-weight: 700;
+  }
+  .main-pane {
+    flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column;
+    border-radius: 20px; background: var(--glass); backdrop-filter: blur(20px);
+    border: 1px solid var(--border); overflow: hidden;
+  }
+  .chat-header {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 14px 18px; border-bottom: 1px solid var(--border); flex-shrink: 0;
+  }
+  .chat-header-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .chat-header-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .feed {
+    flex: 1; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .msg-card {
+    padding: 12px 14px; border-radius: 16px; background: rgba(255,255,255,0.05);
+    border: 1px solid rgba(255,255,255,0.08); display: flex; flex-direction: column; gap: 6px;
+  }
+  .msg-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--muted); }
+  .tag-del { color: var(--red); font-weight: 700; }
+  .tag-edit { color: var(--amber); font-weight: 700; }
+  .msg-body { font-size: 14px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
+  .msg-old { font-size: 13px; color: var(--muted); text-decoration: line-through; }
+  .panel-full {
+    flex: 1; overflow-y: auto; padding: 20px; border-radius: 20px;
+    background: var(--glass); backdrop-filter: blur(20px); border: 1px solid var(--border);
+  }
+  .grid-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; margin-top: 14px; }
+  .mini-card { padding: 14px; border-radius: 16px; background: rgba(255,255,255,0.05); border: 1px solid var(--border); }
+  .err { color: #FF6961; font-size: 13px; }
+  @media (max-width: 820px) {
+    .workspace { flex-direction: column; }
+    .sidebar { width: 100%; max-height: 42%; }
+  }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <div class="card">
-    <div class="row" style="justify-content:space-between">
-      <h2 style="margin:0">Nexogram 24/7 Sync Monitor</h2>
-      <div class="row">
-        <span id="tg" class="pill">TG: ...</span>
-        <span id="cnt" class="pill">Archived: 0</span>
-        <span id="ws" class="pill">WS: idle</span>
+<div id="loginView" class="login-wrap">
+  <form class="login-card" onsubmit="doLogin(event)">
+    <svg class="login-logo" viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg">
+      <rect width="256" height="256" rx="58" fill="#14171F"/>
+      <path d="M82 178 L108 123 L130 153 L156 95" fill="none" stroke="#0A95FF" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M186 68 L54 126 L106 148 L128 202 L186 68 Z" fill="none" stroke="#FFFFFF" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M82 178 L108 123" fill="none" stroke="#0A95FF" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <h1>Nexogram 24/7 Cloud</h1>
+    <p>Введите <code>SYNC_AUTH_TOKEN</code> для входа. Сессия хранится в защищённой <code>HttpOnly</code> cookie.</p>
+    <input id="tokInput" class="input" type="password" placeholder="SYNC_AUTH_TOKEN" autocomplete="current-password" required>
+    <button class="btn" type="submit">Войти в панель</button>
+    <div id="loginErr" class="err hidden"></div>
+  </form>
+</div>
+
+<div id="appView" class="app hidden">
+  <div class="topbar">
+    <div class="brand">
+      <svg width="28" height="28" viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg">
+        <rect width="256" height="256" rx="58" fill="#14171F"/>
+        <path d="M82 178 L108 123 L130 153 L156 95" fill="none" stroke="#0A95FF" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M186 68 L54 126 L106 148 L128 202 L186 68 Z" fill="none" stroke="#FFFFFF" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M82 178 L108 123" fill="none" stroke="#0A95FF" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span>Nexogram Cloud</span>
+    </div>
+    <div class="tabs">
+      <button class="tab active" onclick="switchTab('deleted', this)">Удалёнки</button>
+      <button class="tab" onclick="switchTab('tracker', this)">Трекер онлайна</button>
+      <button class="tab" onclick="switchTab('schedule', this)">Расписание</button>
+    </div>
+    <div class="status-row">
+      <span class="pill"><span id="tgDot" class="dot"></span><span id="tgLabel">TG: ...</span></span>
+      <span id="cntPill" class="pill">0 событий</span>
+      <span id="wsPill" class="pill">WS: ...</span>
+      <button class="btn-ghost" onclick="doLogout()">Выйти</button>
+    </div>
+  </div>
+
+  <div id="tabDeleted" class="workspace">
+    <div class="sidebar">
+      <input id="searchBox" class="input" type="search" placeholder="Поиск по чатам и тексту..." oninput="renderChats(); renderFeed();">
+      <div class="filter-row">
+        <button id="fAll" class="chip active" onclick="setFilter('all')">Все чаты</button>
+        <button id="fExcl" class="chip" onclick="setFilter('excluded')">Исключённые</button>
+      </div>
+      <div id="chatList" class="chat-list"></div>
+    </div>
+    <div class="main-pane">
+      <div id="chatHeader" class="chat-header hidden">
+        <div class="chat-header-left">
+          <div id="hdrAvatar" class="avatar"></div>
+          <div style="min-width:0">
+            <div id="hdrTitle" style="font-size:16px;font-weight:700"></div>
+            <div id="hdrSub" style="font-size:12px;color:var(--muted)"></div>
+          </div>
+        </div>
+        <div class="chat-header-actions">
+          <button id="exclBtn" onclick="toggleExcludeSelected()"></button>
+          <button class="btn-ghost" onclick="purgeSelected()">Очистить</button>
+        </div>
+      </div>
+      <div id="feed" class="feed">
+        <div style="color:var(--muted);margin:auto;text-align:center">Выберите чат слева для просмотра удалённых и изменённых сообщений</div>
       </div>
     </div>
-    <div class="row" style="margin-top:14px">
-      <input id="tok" type="password" placeholder="Введите SYNC_AUTH_TOKEN">
-      <button onclick="connectAll()">Подключиться</button>
-    </div>
   </div>
-  <div class="card">
-    <h3 style="margin-top:0">Пойманные удалёнки и правки</h3>
-    <div id="feed"><div class="meta">Введите токен и нажмите «Подключиться».</div></div>
+
+  <div id="tabTracker" class="panel-full hidden">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+      <h2 style="margin:0;font-size:18px">Трекер онлайна (24/7 Cloud)</h2>
+      <div style="display:flex;gap:8px">
+        <input id="trackUid" class="input" style="width:160px" placeholder="User ID">
+        <input id="trackLbl" class="input" style="width:160px" placeholder="Имя (опц.)">
+        <button class="btn" onclick="addTracked()">Добавить</button>
+      </div>
+    </div>
+    <div id="trackerBody" class="grid-cards"></div>
+  </div>
+
+  <div id="tabSchedule" class="panel-full hidden">
+    <h2 style="margin:0;font-size:18px">Запланированные выходы в онлайн</h2>
+    <div id="scheduleBody" class="grid-cards"></div>
   </div>
 </div>
+
 <script>
-const tokEl = document.getElementById('tok');
-tokEl.value = localStorage.getItem('nexo_tok') || '';
-let socket = null;
+let chats = [];
+let events = [];
+let selectedChatId = null;
+let filterMode = 'all';
+let ws = null;
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
+
+function initials(title, chatId) {
+  const t = (title || '').trim();
+  if (!t) return String(chatId).slice(-2);
+  return t.slice(0, 2).toUpperCase();
+}
+
+function gradFor(id) {
+  const grads = [
+    'linear-gradient(135deg,#0088FF,#5E5CE6)',
+    'linear-gradient(135deg,#30D158,#00A6FF)',
+    'linear-gradient(135deg,#FF375F,#FF9F0A)',
+    'linear-gradient(135deg,#AF52DE,#5E5CE6)'
+  ];
+  return grads[Math.abs(Number(id) || 0) % grads.length];
+}
+
+function avatarHtml(chat) {
+  const init = esc(initials(chat.title, chat.chat_id));
+  const bg = gradFor(chat.chat_id);
+  if (chat.has_avatar) {
+    return `<div class="avatar" style="background:${bg}"><img src="/api/v1/chats/${chat.chat_id}/avatar" onerror="this.remove()"><span>${init}</span></div>`;
+  }
+  return `<div class="avatar" style="background:${bg}">${init}</div>`;
+}
+
+async function checkAuthAndBoot() {
+  try {
+    const r = await fetch('/health', { credentials: 'same-origin' });
+    const h = await r.json();
+    if (h.auth_ok) {
+      showApp(h);
+      return;
+    }
+  } catch {}
+  document.getElementById('loginView').classList.remove('hidden');
+  document.getElementById('appView').classList.add('hidden');
+}
+
+async function doLogin(e) {
+  e.preventDefault();
+  const errEl = document.getElementById('loginErr');
+  errEl.classList.add('hidden');
+  const token = document.getElementById('tokInput').value.trim();
+  const r = await fetch('/api/v1/auth/login', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token })
+  });
+  if (!r.ok) {
+    errEl.textContent = r.status === 429 ? 'Слишком много попыток. Подождите 15 минут.' : 'Неверный токен';
+    errEl.classList.remove('hidden');
+    return;
+  }
+  document.getElementById('tokInput').value = '';
+  const hr = await fetch('/health', { credentials: 'same-origin' });
+  showApp(await hr.json());
+}
+
+async function doLogout() {
+  await fetch('/api/v1/auth/logout', { method: 'POST', credentials: 'same-origin' });
+  if (ws) ws.close();
+  location.reload();
+}
+
+function showApp(health) {
+  document.getElementById('loginView').classList.add('hidden');
+  document.getElementById('appView').classList.remove('hidden');
+  applyHealth(health);
+  loadAllData();
+  connectWs();
+}
+
+function applyHealth(h) {
+  document.getElementById('tgDot').className = 'dot ' + (h.tg_connected ? 'on' : '');
+  document.getElementById('tgLabel').textContent = h.tg_connected ? 'TG: Online' : 'TG: Offline';
+  document.getElementById('cntPill').textContent = `${h.archived_count} событий`;
+}
 
 async function refreshHealth() {
   try {
-    const r = await fetch('/health');
+    const r = await fetch('/health', { credentials: 'same-origin' });
     const h = await r.json();
-    document.getElementById('tg').textContent = 'TG: ' + (h.tg_connected ? 'ONLINE' : 'OFFLINE');
-    document.getElementById('tg').className = 'pill ' + (h.tg_connected ? 'ok' : '');
-    document.getElementById('cnt').textContent = 'Archived: ' + h.archived_count;
+    if (!h.auth_ok) { location.reload(); return; }
+    applyHealth(h);
   } catch {}
 }
 
-function renderEvent(e) {
-  const cls = e.kind === 'deleted' ? 'del' : 'edit';
-  const label = e.kind === 'deleted' ? 'УДАЛЕНО' : 'ИЗМЕНЕНО';
-  const media = e.vault_media ? ` | Vault: ${e.vault_media.media_kind} (#${e.vault_media.vault_message_id})` : '';
-  const diff = e.new_text ? `<div class="meta">Было: ${esc(e.text)}</div><div>Стало: ${esc(e.new_text)}</div>` : `<div>${esc(e.text || '[медиа без текста]')}</div>`;
-  return `<div class="ev"><div class="meta"><span class="${cls}">${label}</span> · chat ${e.chat_id} · msg ${e.message_id}${media} · ${e.observed_at}</div>${diff}</div>`;
+async function loadAllData() {
+  const [cr, sr] = await Promise.all([
+    fetch('/api/v1/chats', { credentials: 'same-origin' }),
+    fetch('/api/v1/sync?since=0&limit=500', { credentials: 'same-origin' })
+  ]);
+  if (cr.ok) chats = await cr.json();
+  if (sr.ok) {
+    const sd = await sr.json();
+    events = sd.events || [];
+  }
+  if (selectedChatId === null && chats.length > 0) {
+    selectedChatId = chats[0].chat_id;
+  }
+  renderChats();
+  renderFeed();
 }
 
-function esc(s) { return String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+function setFilter(mode) {
+  filterMode = mode;
+  document.getElementById('fAll').classList.toggle('active', mode === 'all');
+  document.getElementById('fExcl').classList.toggle('active', mode === 'excluded');
+  renderChats();
+}
 
-async function connectAll() {
-  const t = tokEl.value.trim();
-  if (!t) return;
-  localStorage.setItem('nexo_tok', t);
-  const res = await fetch('/api/v1/sync?since=0&limit=100', { headers: { Authorization: 'Bearer ' + t } });
+function renderChats() {
+  const q = (document.getElementById('searchBox').value || '').toLowerCase();
+  const listEl = document.getElementById('chatList');
+  const filtered = chats.filter(c => {
+    if (filterMode === 'excluded' && !c.is_excluded) return false;
+    if (!q) return true;
+    return (c.title || '').toLowerCase().includes(q)
+      || (c.username || '').toLowerCase().includes(q)
+      || String(c.chat_id).includes(q);
+  });
+  if (!filtered.length) {
+    listEl.innerHTML = '<div style="padding:16px;color:var(--muted);font-size:13px;text-align:center">Чаты не найдены</div>';
+    return;
+  }
+  listEl.innerHTML = filtered.map(c => {
+    const name = c.title || `Chat ${c.chat_id}`;
+    const time = c.last_event_at ? c.last_event_at.slice(11, 16) : '';
+    const excl = c.is_excluded ? '<span class="badge-excl">ИСКЛ.</span>' : '';
+    return `<div class="chat-item ${c.chat_id === selectedChatId ? 'active' : ''}" onclick="selectChat(${c.chat_id})">
+      ${avatarHtml(c)}
+      <div class="chat-meta">
+        <div class="chat-top"><span class="chat-name">${esc(name)}</span><span class="chat-time">${esc(time)}</span></div>
+        <div class="chat-sub"><span>${c.event_count} событий</span>${excl}</div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function selectChat(id) {
+  selectedChatId = id;
+  renderChats();
+  renderFeed();
+}
+
+function renderFeed() {
+  const hdr = document.getElementById('chatHeader');
   const feed = document.getElementById('feed');
-  if (!res.ok) { feed.innerHTML = '<div class="del">Ошибка авторизации (' + res.status + ')</div>'; return; }
-  const data = await res.json();
-  feed.innerHTML = data.events.length ? data.events.slice().reverse().map(renderEvent).join('') : '<div class="meta">Пока пусто. Удалите сообщение в Telegram для проверки.</div>';
+  const chat = chats.find(c => c.chat_id === selectedChatId);
+  if (!chat) {
+    hdr.classList.add('hidden');
+    return;
+  }
+  hdr.classList.remove('hidden');
+  document.getElementById('hdrAvatar').outerHTML = avatarHtml(chat).replace('class="avatar"', 'id="hdrAvatar" class="avatar"');
+  document.getElementById('hdrTitle').textContent = chat.title || `Chat ${chat.chat_id}`;
+  document.getElementById('hdrSub').textContent = (chat.username ? `@${chat.username} · ` : '') + `ID: ${chat.chat_id}`;
 
-  if (socket) socket.close();
+  const exclBtn = document.getElementById('exclBtn');
+  if (chat.is_excluded) {
+    exclBtn.className = 'btn-ok';
+    exclBtn.textContent = 'Включить сохранение удалёнок';
+  } else {
+    exclBtn.className = 'btn-danger';
+    exclBtn.textContent = 'Не сохранять удалёнки';
+  }
+
+  const q = (document.getElementById('searchBox').value || '').toLowerCase();
+  const chatEvents = events.filter(e => e.chat_id === selectedChatId && (!q || (e.text || '').toLowerCase().includes(q) || (e.new_text || '').toLowerCase().includes(q)));
+  if (!chatEvents.length) {
+    feed.innerHTML = '<div style="color:var(--muted);margin:auto">Нет сохранённых событий для этого чата</div>';
+    return;
+  }
+  feed.innerHTML = chatEvents.slice().reverse().map(e => {
+    const isDel = e.kind === 'deleted';
+    const tag = isDel ? '<span class="tag-del">УДАЛЕНО</span>' : '<span class="tag-edit">ИЗМЕНЕНО</span>';
+    const media = e.vault_media ? ` · 📎 ${esc(e.vault_media.media_kind)}` : '';
+    const body = e.new_text
+      ? `<div class="msg-old">${esc(e.text)}</div><div class="msg-body">${esc(e.new_text)}</div>`
+      : `<div class="msg-body">${esc(e.text || '[медиа без текста]')}</div>`;
+    return `<div class="msg-card"><div class="msg-head"><span>${tag}${media}</span><span>${esc(e.observed_at.replace('T',' ').slice(0,19))}</span></div>${body}</div>`;
+  }).join('');
+}
+
+async function toggleExcludeSelected() {
+  const chat = chats.find(c => c.chat_id === selectedChatId);
+  if (!chat) return;
+  if (chat.is_excluded) {
+    await fetch(`/api/v1/excluded-chats?chat_id=${chat.chat_id}`, { method: 'DELETE', credentials: 'same-origin' });
+  } else {
+    await fetch('/api/v1/excluded-chats', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chat.chat_id, purge: false })
+    });
+  }
+  await loadAllData();
+}
+
+async function purgeSelected() {
+  if (!selectedChatId) return;
+  if (!confirm('Удалить все сохранённые удалёнки этого чата и отключить сохранение?')) return;
+  await fetch('/api/v1/excluded-chats', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_id: selectedChatId, purge: true })
+  });
+  await loadAllData();
+}
+
+function connectWs() {
+  if (ws) ws.close();
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  socket = new WebSocket(`${proto}//${location.host}/ws/v1/stream?token=${encodeURIComponent(t)}`);
-  socket.onopen = () => document.getElementById('ws').textContent = 'WS: LIVE';
-  socket.onclose = () => document.getElementById('ws').textContent = 'WS: closed';
-  socket.onmessage = (m) => {
+  ws = new WebSocket(`${proto}//${location.host}/ws/v1/stream`);
+  ws.onopen = () => document.getElementById('wsPill').textContent = 'WS: Live';
+  ws.onclose = () => document.getElementById('wsPill').textContent = 'WS: Closed';
+  ws.onmessage = (m) => {
     const ev = JSON.parse(m.data);
-    feed.insertAdjacentHTML('afterbegin', renderEvent(ev));
+    events.push(ev);
+    loadAllData();
     refreshHealth();
   };
 }
 
-refreshHealth();
+function switchTab(name, btn) {
+  document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  document.getElementById('tabDeleted').classList.toggle('hidden', name !== 'deleted');
+  document.getElementById('tabTracker').classList.toggle('hidden', name !== 'tracker');
+  document.getElementById('tabSchedule').classList.toggle('hidden', name !== 'schedule');
+  if (name === 'tracker') loadTracker();
+  if (name === 'schedule') loadSchedule();
+}
+
+async function loadTracker() {
+  const r = await fetch('/api/v1/online-tracker', { credentials: 'same-origin' });
+  if (!r.ok) return;
+  const d = await r.json();
+  const body = document.getElementById('trackerBody');
+  const users = (d.tracked || []).map(u => `<div class="mini-card"><b>${esc(u.label || 'User')}</b> · ID ${u.user_id}</div>`).join('');
+  const evs = (d.events || []).slice(0, 20).map(e => `<div class="mini-card">ID ${e.user_id} → <b>${esc(e.status)}</b><div style="font-size:12px;color:var(--muted)">${new Date(e.observed_at_unix * 1000).toLocaleString()}</div></div>`).join('');
+  body.innerHTML = users + evs || '<div style="color:var(--muted)">Нет отслеживаемых пользователей</div>';
+}
+
+async function addTracked() {
+  const uid = Number(document.getElementById('trackUid').value);
+  const label = document.getElementById('trackLbl').value.trim();
+  if (!uid) return;
+  await fetch('/api/v1/online-tracker', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ user_id: uid, label })
+  });
+  loadTracker();
+}
+
+async function loadSchedule() {
+  const r = await fetch('/api/v1/schedule-online', { credentials: 'same-origin' });
+  if (!r.ok) return;
+  const tasks = await r.json();
+  const body = document.getElementById('scheduleBody');
+  body.innerHTML = (tasks || []).map(t => `<div class="mini-card"><b>${esc(t.label || 'Онлайн')}</b> · ${t.duration_sec} сек<div style="font-size:12px;color:var(--muted)">${new Date(t.execute_at_unix * 1000).toLocaleString()} · ${esc(t.status)}</div></div>`).join('') || '<div style="color:var(--muted)">Нет запланированных задач</div>';
+}
+
+checkAuthAndBoot();
 setInterval(refreshHealth, 15000);
-if (tokEl.value) connectAll();
 </script>
 </body>
-</html>"#;
+</html>"##;
 
 #[cfg(test)]
 mod tests {
@@ -469,13 +1250,13 @@ mod tests {
 
         let (tx, _) = broadcast::channel(16);
         let (status_tx, _) = broadcast::channel(16);
-        let state = AppState {
+        let state = AppState::new(
             db,
-            auth_token: "super-secret".to_string(),
-            tg_connected: Arc::new(AtomicBool::new(false)),
+            "super-secret".to_string(),
+            Arc::new(AtomicBool::new(false)),
             tx,
             status_tx,
-        };
+        );
         let app = build_router(state);
 
         // Unauthorized request -> 401
@@ -510,13 +1291,13 @@ mod tests {
         let db = SyncDb::connect("sqlite::memory:").await.unwrap();
         let (tx, _) = broadcast::channel(16);
         let (status_tx, _) = broadcast::channel(16);
-        let state = AppState {
+        let state = AppState::new(
             db,
-            auth_token: "super-secret".to_string(),
-            tg_connected: Arc::new(AtomicBool::new(true)),
+            "super-secret".to_string(),
+            Arc::new(AtomicBool::new(true)),
             tx,
             status_tx,
-        };
+        );
         let app = build_router(state);
 
         // 1. Missing token -> auth_ok: false
@@ -529,7 +1310,7 @@ mod tests {
         let body = axum::body::to_bytes(no_tok.into_body(), usize::MAX).await.unwrap();
         let h: HealthResponse = serde_json::from_slice(&body).unwrap();
         assert!(!h.auth_ok);
-        assert!(h.tg_connected);
+        assert!(!h.tg_connected);
 
         // 2. Wrong token -> auth_ok: false
         let bad_tok = app
@@ -569,13 +1350,13 @@ mod tests {
         let db = SyncDb::connect("sqlite::memory:").await.unwrap();
         let (tx, _) = broadcast::channel(16);
         let (status_tx, _) = broadcast::channel(16);
-        let state = AppState {
-            db: db.clone(),
-            auth_token: "super-secret".to_string(),
-            tg_connected: Arc::new(AtomicBool::new(true)),
+        let state = AppState::new(
+            db.clone(),
+            "super-secret".to_string(),
+            Arc::new(AtomicBool::new(true)),
             tx,
             status_tx,
-        };
+        );
         let app = build_router(state);
 
         // 1. Unauthorized POST -> 401
@@ -673,13 +1454,13 @@ mod tests {
         let db = SyncDb::connect("sqlite::memory:").await.unwrap();
         let (tx, _) = broadcast::channel(16);
         let (status_tx, _) = broadcast::channel(16);
-        let state = AppState {
-            db: db.clone(),
-            auth_token: "super-secret".to_string(),
-            tg_connected: Arc::new(AtomicBool::new(true)),
+        let state = AppState::new(
+            db.clone(),
+            "super-secret".to_string(),
+            Arc::new(AtomicBool::new(true)),
             tx,
             status_tx,
-        };
+        );
         let app = build_router(state);
 
         // 1. Unauthorized GET -> 401
@@ -753,5 +1534,170 @@ mod tests {
             .unwrap();
         assert_eq!(del.status(), StatusCode::OK);
         assert!(!db.is_user_tracked(555).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn security_cookie_login_health_redaction_and_rate_limit() {
+        let db = SyncDb::connect("sqlite::memory:").await.unwrap();
+        db.cache_message(100, 1, 200, "secret msg", None, Utc::now())
+            .await
+            .unwrap();
+        db.record_delete(Some(100), 1, None).await.unwrap();
+
+        let (tx, _) = broadcast::channel(16);
+        let (status_tx, _) = broadcast::channel(16);
+        let state = AppState::new(
+            db,
+            "super-secret".to_string(),
+            Arc::new(AtomicBool::new(true)),
+            tx,
+            status_tx,
+        );
+        let app = build_router(state);
+
+        // Unauthenticated /health hides archived_count and tg_connected
+        let h_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(h_unauth.status(), StatusCode::OK);
+        assert_eq!(
+            h_unauth.headers().get(header::X_FRAME_OPTIONS).unwrap(),
+            "DENY"
+        );
+        let hb: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(h_unauth.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hb["auth_ok"], false);
+        assert_eq!(hb["archived_count"], 0);
+        assert_eq!(hb["tg_connected"], false);
+
+        // Login sets HttpOnly cookie
+        let login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header("Content-Type", "application/json")
+                    .header("X-Forwarded-For", "1.2.3.4")
+                    .body(Body::from(r#"{"token":"super-secret"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::OK);
+        let set_cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("HttpOnly"));
+        let cookie_kv = set_cookie.split(';').next().unwrap().to_string();
+
+        // Cookie authorizes /api/v1/chats
+        let chats_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/chats")
+                    .header(header::COOKIE, cookie_kv)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(chats_resp.status(), StatusCode::OK);
+
+        // 5 bad attempts from same IP -> 429 rate limit
+        for i in 0..5 {
+            let bad = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/sync")
+                        .header("X-Forwarded-For", "9.9.9.9")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if i < 4 {
+                assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+            } else {
+                assert_eq!(bad.status(), StatusCode::TOO_MANY_REQUESTS);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn excluded_chats_and_summaries_work() {
+        let db = SyncDb::connect("sqlite::memory:").await.unwrap();
+        db.upsert_chat_metadata(42, "Test Chat", "test_chat", None)
+            .await
+            .unwrap();
+        db.cache_message(42, 1, 7, "bye", None, Utc::now())
+            .await
+            .unwrap();
+        db.record_delete(Some(42), 1, None).await.unwrap();
+
+        let (tx, _) = broadcast::channel(16);
+        let (status_tx, _) = broadcast::channel(16);
+        let state = AppState::new(
+            db.clone(),
+            "super-secret".to_string(),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            status_tx,
+        );
+        let app = build_router(state);
+
+        // Exclude chat 42
+        let excl = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/excluded-chats")
+                    .header("Authorization", "Bearer super-secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"chat_id":42,"purge":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(excl.status(), StatusCode::OK);
+        assert!(db.is_chat_excluded(42).await.unwrap());
+
+        let summaries = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/chats")
+                    .header("Authorization", "Bearer super-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(summaries.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(summaries.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body[0]["title"], "Test Chat");
+        assert_eq!(body[0]["is_excluded"], true);
     }
 }

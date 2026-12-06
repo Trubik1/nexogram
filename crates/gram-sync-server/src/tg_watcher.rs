@@ -100,6 +100,31 @@ fn classify_media(media: &Media) -> (&'static str, Option<String>) {
     }
 }
 
+async fn sync_chat_metadata(client: &Client, db: &SyncDb, chat: &Chat) {
+    let title = chat.name();
+    let username = chat.username().unwrap_or("");
+    let mut avatar_bytes: Option<Vec<u8>> = None;
+    if let Some(dl) = chat.photo_downloadable(false) {
+        let mut iter = client.iter_download(&dl);
+        let mut buf = Vec::new();
+        while let Ok(Some(chunk)) = iter.next().await {
+            if buf.len() + chunk.len() > 512 * 1024 {
+                break;
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        if !buf.is_empty() {
+            avatar_bytes = Some(buf);
+        }
+    }
+    if let Err(err) = db
+        .upsert_chat_metadata(chat.id(), title, username, avatar_bytes.as_deref())
+        .await
+    {
+        warn!(?err, chat_id = chat.id(), "Failed to upsert chat metadata");
+    }
+}
+
 async fn resolve_vault_chat(client: &Client, vault_channel_id: Option<i64>) -> Option<Chat> {
     let target_id = vault_channel_id?;
     let mut dialogs = client.iter_dialogs();
@@ -218,6 +243,23 @@ pub async fn run_watcher(
             "Connected to Telegram MTProto; watching for edits and deletions 24/7"
         );
 
+        let meta_client = client.clone();
+        let meta_db = db.clone();
+        tokio::spawn(async move {
+            let mut dialogs = meta_client.iter_dialogs();
+            let mut count = 0usize;
+            while let Ok(Some(dialog)) = dialogs.next().await {
+                let chat = dialog.chat();
+                if !meta_db.has_chat_metadata(chat.id()).await.unwrap_or(false) {
+                    sync_chat_metadata(&meta_client, &meta_db, chat).await;
+                }
+                count += 1;
+                if count >= 200 {
+                    break;
+                }
+            }
+        });
+
         let sched_client = client.clone();
         let sched_db = db.clone();
         let sched_handle = tokio::spawn(async move {
@@ -254,6 +296,12 @@ pub async fn run_watcher(
             match next_upd {
                 Ok(Update::NewMessage(msg)) => {
                     let chat_id = msg.chat().id();
+                    if !db.has_chat_metadata(chat_id).await.unwrap_or(false) {
+                        sync_chat_metadata(&client, &db, &msg.chat()).await;
+                    }
+                    if db.is_chat_excluded(chat_id).await.unwrap_or(false) {
+                        continue;
+                    }
                     let sender_id = msg.sender().map(|s| s.id()).unwrap_or(0);
                     let vault_ref = maybe_archive_media(
                         &client,
@@ -279,6 +327,9 @@ pub async fn run_watcher(
                 }
                 Ok(Update::MessageEdited(msg)) => {
                     let chat_id = msg.chat().id();
+                    if db.is_chat_excluded(chat_id).await.unwrap_or(false) {
+                        continue;
+                    }
                     match db.record_edit(chat_id, msg.id(), msg.text()).await {
                         Ok(Some(event)) => {
                             let _ = tx.send(event);
@@ -289,6 +340,11 @@ pub async fn run_watcher(
                 }
                 Ok(Update::MessageDeleted(deletion)) => {
                     let chat_id = deletion.channel_id();
+                    if let Some(cid) = chat_id {
+                        if db.is_chat_excluded(cid).await.unwrap_or(false) {
+                            continue;
+                        }
+                    }
                     for msg_id in deletion.messages() {
                         match db.record_delete(chat_id, *msg_id, None).await {
                             Ok(Some(event)) => {

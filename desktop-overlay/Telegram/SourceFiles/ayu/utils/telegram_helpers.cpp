@@ -738,6 +738,8 @@ void processMessageDelete(not_null<HistoryItem*> item) {
 			item->applyTTL(0);
 		}
 		item->setDeleted();
+		item->history()->owner().requestItemShowHighlight(item);
+		item->history()->owner().requestItemResize(item);
 		AyuMessages::addDeletedMessage(item);
 	}
 }
