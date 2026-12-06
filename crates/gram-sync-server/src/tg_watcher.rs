@@ -253,6 +253,15 @@ pub async fn run_watcher(
                 if !meta_db.has_chat_metadata(chat.id()).await.unwrap_or(false) {
                     sync_chat_metadata(&meta_client, &meta_db, chat).await;
                 }
+                if count < 30 && !meta_db.is_chat_excluded(chat.id()).await.unwrap_or(false) {
+                    let mut msgs = meta_client.iter_messages(chat).limit(30);
+                    while let Ok(Some(m)) = msgs.next().await {
+                        let sender_id = m.sender().map(|s| s.id()).unwrap_or(0);
+                        let _ = meta_db
+                            .cache_message(chat.id(), m.id(), sender_id, m.text(), None, m.date())
+                            .await;
+                    }
+                }
                 count += 1;
                 if count >= 200 {
                     break;
