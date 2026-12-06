@@ -52,6 +52,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtCore/QFile>
 #include <QtCore/QLocale>
 #include <QtGui/QWheelEvent>
+#include <QtSvg/QSvgRenderer>
 #include "ui/chat/chat_theme.h"
 #include "ui/controls/swipe_handler.h"
 #include "ui/controls/userpic_button.h"
@@ -377,7 +378,7 @@ MainMenu::MainMenu(
 	}, shadow->lifetime());
 
 	_nightThemeSwitch.setCallback([this] {
-		Expects(_nightThemeToggle != nullptr);
+		if (!_nightThemeToggle) return;
 
 		const auto nightMode = Window::Theme::IsNightMode();
 		if (_nightThemeToggle->toggled() != nightMode) {
@@ -853,48 +854,6 @@ void MainMenu::setupMenu() {
 		controller->showSettings();
 	});
 
-	if (settings.showNightModeToggleInDrawer()) {
-
-	_nightThemeToggle = addAction(
-		tr::lng_menu_night_mode(),
-		{ &st::menuIconNightMode }
-	)->toggleOn(_nightThemeSwitches.events_starting_with(
-		Window::Theme::IsNightMode()
-	));
-	_nightThemeToggle->toggledChanges(
-	) | rpl::filter([=](bool night) {
-		return (night != Window::Theme::IsNightMode());
-	}) | rpl::on_next([=](bool night) {
-		if (Window::Theme::Background()->editingTheme()) {
-			_nightThemeSwitches.fire(!night);
-			controller->show(Ui::MakeInformBox(
-				tr::lng_theme_editor_cant_change_theme()));
-			return;
-		}
-		const auto weak = base::make_weak(this);
-		const auto toggle = [=] {
-			if (!weak) {
-				Window::Theme::ToggleNightMode();
-				Window::Theme::KeepApplied();
-			} else {
-				_nightThemeSwitch.callOnce(st::mainMenu.itemToggle.duration);
-			}
-		};
-		Window::Theme::ToggleNightModeWithConfirmation(
-			&_controller->window(),
-			toggle);
-	}, _nightThemeToggle->lifetime());
-	Core::App().settings().systemDarkModeValue(
-	) | rpl::on_next([=](std::optional<bool> darkMode) {
-		const auto darkModeEnabled
-			= Core::App().settings().systemDarkModeEnabled();
-		if (darkModeEnabled && darkMode.has_value()) {
-			_nightThemeSwitches.fire_copy(*darkMode);
-		}
-	}, _nightThemeToggle->lifetime());
-
-	}
-
 	if (settings.showGhostToggleInDrawer()) {
 		auto ghostActiveChanges = AyuSettings::getInstance().useGlobalGhostModeValue()
 			| rpl::map([controller = _controller](bool) {
@@ -943,6 +902,7 @@ void MainMenu::setupMenu() {
 			return;
 		}
 		controller->show(Box([=](not_null<Ui::GenericBox*> box) {
+			box->setWidth(440);
 			box->setTitle(rpl::single(QString("Вход в онлайн по расписанию")));
 
 			const auto now = QDateTime::currentDateTime().addSecs(300);
@@ -954,10 +914,10 @@ void MainMenu::setupMenu() {
 
 			const auto formatDateLabel = [=](const QDate &d) {
 				const auto loc = QLocale(QLocale::Russian);
-				if (d.year() == QDate::currentDate().year()) {
-					return loc.toString(d, u"d MMMM"_q);
-				}
-				return loc.toString(d, u"d MMMM yyyy"_q);
+				const auto s = (d.year() == QDate::currentDate().year())
+					? loc.toString(d, u"d MMMM"_q)
+					: loc.toString(d, u"d MMMM yyyy"_q);
+				return QString("Дата входа: %1 (выбрать дату)").arg(s);
 			};
 
 			auto dateText = std::make_shared<rpl::variable<QString>>(
@@ -996,7 +956,7 @@ void MainMenu::setupMenu() {
 				, _zeroPad(zeroPad)
 				, _suffix(std::move(suffix))
 				, _onChange(std::move(onChange)) {
-					setFixedHeight(150);
+					setFixedHeight(190);
 					setCursor(style::cur_pointer);
 				}
 
@@ -1004,6 +964,8 @@ void MainMenu::setupMenu() {
 					_min = minVal;
 					_max = maxVal;
 					_val = std::clamp(val, _min, _max);
+					_scrollAnim.stop();
+					_animOffset = 0.;
 					if (_onChange) _onChange(_val);
 					update();
 				}
@@ -1017,15 +979,16 @@ void MainMenu::setupMenu() {
 				void paintEvent(QPaintEvent *e) override {
 					Painter p(this);
 					PainterHighQualityEnabler hq(p);
-					const int rowH = 30;
+					const int rowH = 38;
 					const int cy = height() / 2;
 					p.setPen(Qt::NoPen);
 					p.setBrush(st::windowBgOver);
 					p.drawRoundedRect(
 						QRectF(4, cy - rowH / 2, width() - 8, rowH),
-						8,
-						8);
+						10,
+						10);
 
+					const double dy = _animOffset * _scrollAnim.value(0.);
 					const int span = _max - _min + 1;
 					for (int offset = -2; offset <= 2; ++offset) {
 						int v = _val + offset;
@@ -1034,14 +997,19 @@ void MainMenu::setupMenu() {
 						const QString txt = (_zeroPad
 							? QString("%1").arg(v, 2, 10, QLatin1Char('0'))
 							: QString::number(v)) + _suffix;
-						const QRect r(0, cy + offset * rowH - rowH / 2, width(), rowH);
+						const QRectF r(0, cy + offset * rowH + dy - rowH / 2.0, width(), rowH);
 						if (offset == 0) {
-							p.setFont(st::semiboldFont->bold());
+							QFont f = font();
+							f.setPixelSize(22);
+							f.setWeight(QFont::Bold);
+							p.setFont(f);
 							p.setPen(st::windowFg);
 						} else {
-							p.setFont(st::normalFont);
+							QFont f = font();
+							f.setPixelSize(std::abs(offset) == 1 ? 15 : 12);
+							p.setFont(f);
 							auto c = st::windowSubTextFg->c;
-							c.setAlphaF(std::abs(offset) == 1 ? 0.7 : 0.35);
+							c.setAlphaF(std::abs(offset) == 1 ? 0.72 : 0.35);
 							p.setPen(c);
 						}
 						p.drawText(r, Qt::AlignCenter, txt);
@@ -1058,7 +1026,7 @@ void MainMenu::setupMenu() {
 
 				void mousePressEvent(QMouseEvent *e) override {
 					if (e->button() == Qt::LeftButton) {
-						const int rowH = 30;
+						const int rowH = 38;
 						const int offset = int(std::floor((e->pos().y() - (height() / 2.0 - rowH / 2.0)) / rowH));
 						if (offset != 0) {
 							step(offset);
@@ -1073,6 +1041,13 @@ void MainMenu::setupMenu() {
 					while (v < _min) v += span;
 					while (v > _max) v -= span;
 					_val = v;
+					_animOffset = std::clamp(delta, -2, 2) * 38.0;
+					_scrollAnim.start(
+						[=] { update(); },
+						1.0,
+						0.0,
+						160,
+						anim::easeOutCubic);
 					if (_onChange) _onChange(_val);
 					update();
 				}
@@ -1083,10 +1058,24 @@ void MainMenu::setupMenu() {
 				bool _zeroPad;
 				QString _suffix;
 				Fn<void(int)> _onChange;
+				Ui::Animations::Simple _scrollAnim;
+				double _animOffset = 0.;
 			};
 
+			const auto headersRow = box->addRow(object_ptr<Ui::RpWidget>(box));
+			headersRow->resize(390, 24);
+			const auto hLbl = Ui::CreateChild<Ui::FlatLabel>(headersRow, rpl::single(QString("Часы")), st::defaultFlatLabel);
+			const auto mLbl = Ui::CreateChild<Ui::FlatLabel>(headersRow, rpl::single(QString("Минуты")), st::defaultFlatLabel);
+			const auto dLbl = Ui::CreateChild<Ui::FlatLabel>(headersRow, rpl::single(QString("Время захода")), st::defaultFlatLabel);
+			headersRow->sizeValue() | rpl::on_next([=](QSize s) {
+				const int w3 = std::max(90, (s.width() - 16) / 3);
+				hLbl->setGeometry(0, 2, w3, 20);
+				mLbl->setGeometry(w3 + 8, 2, w3, 20);
+				dLbl->setGeometry((w3 + 8) * 2, 2, s.width() - (w3 + 8) * 2, 20);
+			}, headersRow->lifetime());
+
 			const auto wheelsRow = box->addRow(object_ptr<Ui::RpWidget>(box));
-			wheelsRow->resize(280, 156);
+			wheelsRow->resize(390, 196);
 			const auto hourWheel = Ui::CreateChild<WheelColumn>(
 				wheelsRow,
 				0,
@@ -1112,14 +1101,14 @@ void MainMenu::setupMenu() {
 				QString(" сек"),
 				[=](int v) { *selectedDurVal = v; });
 			wheelsRow->sizeValue() | rpl::on_next([=](QSize s) {
-				const int w3 = std::max(70, (s.width() - 16) / 3);
-				hourWheel->setGeometry(0, 3, w3, 150);
-				minWheel->setGeometry(w3 + 8, 3, w3, 150);
-				durWheel->setGeometry((w3 + 8) * 2, 3, s.width() - (w3 + 8) * 2, 150);
+				const int w3 = std::max(90, (s.width() - 16) / 3);
+				hourWheel->setGeometry(0, 3, w3, 190);
+				minWheel->setGeometry(w3 + 8, 3, w3, 190);
+				durWheel->setGeometry((w3 + 8) * 2, 3, s.width() - (w3 + 8) * 2, 190);
 			}, wheelsRow->lifetime());
 
 			auto unitText = std::make_shared<rpl::variable<QString>>(
-				QString("Единица длительности: Секунды (нажмите для Минут)"));
+				QString("Единица: Секунды (переключить на Мин)"));
 			const auto unitBtn = box->addRow(object_ptr<Ui::SettingsButton>(
 				box,
 				unitText->value(),
@@ -1127,11 +1116,11 @@ void MainMenu::setupMenu() {
 			unitBtn->setClickedCallback([=] {
 				*durIsMinutes = !(*durIsMinutes);
 				if (*durIsMinutes) {
-					*unitText = QString("Единица длительности: Минуты (нажмите для Секунд)");
+					*unitText = QString("Единица: Минуты (переключить на Сек)");
 					durWheel->setSuffix(QString(" мин"));
 					durWheel->setRange(1, 30, 5);
 				} else {
-					*unitText = QString("Единица длительности: Секунды (нажмите для Минут)");
+					*unitText = QString("Единица: Секунды (переключить на Мин)");
 					durWheel->setSuffix(QString(" сек"));
 					durWheel->setRange(5, 60, 15);
 				}
@@ -1184,7 +1173,7 @@ void MainMenu::setupMenu() {
 									const auto row = listLayout->add(
 										object_ptr<Ui::SettingsButton>(
 											listLayout,
-											rpl::single(QString("⏳ %1 (%2) · Отменить").arg(dtStr, durStr)),
+											rpl::single(QString("Ожидает · %1 (%2) · Отменить").arg(dtStr, durStr)),
 											st::settingsButtonNoIcon));
 									row->setClickedCallback([=] {
 										crl::async([=] {
@@ -1201,7 +1190,7 @@ void MainMenu::setupMenu() {
 								} else {
 									listLayout->add(object_ptr<Ui::SettingsButton>(
 										listLayout,
-										rpl::single(QString("✓ %1 (%2) · Выполнен").arg(dtStr, durStr)),
+										rpl::single(QString("Выполнен · %1 (%2)").arg(dtStr, durStr)),
 										st::settingsButtonNoIcon));
 								}
 							}
@@ -1215,8 +1204,8 @@ void MainMenu::setupMenu() {
 								? QString("%1 мин").arg(dur / 60)
 								: QString("%1 сек").arg(dur);
 							const QString stLabel = (ts + dur <= nowSec)
-								? QString("✓ %1 (%2) · История").arg(dtStr, durStr)
-								: QString("⏳ %1 (%2) · Локально").arg(dtStr, durStr);
+								? QString("История · %1 (%2)").arg(dtStr, durStr)
+								: QString("Локально · %1 (%2)").arg(dtStr, durStr);
 							listLayout->add(object_ptr<Ui::SettingsButton>(
 								listLayout,
 								rpl::single(stLabel),
@@ -1272,20 +1261,29 @@ void MainMenu::setupMenu() {
 	const auto cloudOnline = std::make_shared<bool>(false);
 	const auto cloudDot = Ui::CreateChild<Ui::RpWidget>(cloudBtn);
 	cloudDot->setAttribute(Qt::WA_TransparentForMouseEvents);
-	cloudDot->resize(16, 16);
+	cloudDot->resize(22, 22);
 	cloudBtn->sizeValue() | rpl::on_next([=](QSize size) {
 		cloudDot->move(
-			size.width() - cloudDot->width() - 18,
+			size.width() - cloudDot->width() - 16,
 			(size.height() - cloudDot->height()) / 2);
 	}, cloudDot->lifetime());
 	cloudDot->paintRequest() | rpl::on_next([=](QRect clip) {
 		Painter p(cloudDot);
 		PainterHighQualityEnabler hq(p);
-		p.setPen(Qt::NoPen);
-		p.setBrush(*cloudOnline
-			? QColor(0x30, 0xD1, 0x58)
-			: QColor(0xFF, 0x45, 0x3A));
-		p.drawEllipse(QRectF(4.0, 4.0, 8.0, 8.0));
+		const bool ok = *cloudOnline;
+		const QString cloudFill = ok ? u"#5B8DEF"_q : u"#6E7681"_q;
+		const QString badgeFill = ok ? u"#30D158"_q : u"#FF453A"_q;
+		const QString badgePath = ok
+			? u"M12 22C10.1144 22 9.17157 22 8.58579 21.4142C8 20.8284 8 19.8856 8 18C8 16.1144 8 15.1716 8.58579 14.5858C9.17157 14 10.1144 14 12 14C13.8856 14 14.8284 14 15.4142 14.5858C16 15.1716 16 16.1144 16 18C16 19.8856 16 20.8284 15.4142 21.4142C14.8284 22 13.8856 22 12 22ZM14.2492 17.1381C14.5095 16.8777 14.5095 16.4556 14.2492 16.1953C13.9888 15.9349 13.5667 15.9349 13.3064 16.1953L11.1111 18.3905L10.6936 17.973C10.4333 17.7127 10.0112 17.7127 9.75082 17.973C9.49047 18.2334 9.49047 18.6555 9.75082 18.9158L10.6397 19.8047C10.9001 20.0651 11.3222 20.0651 11.5825 19.8047L14.2492 17.1381Z"_q
+			: u"M12 22C10.1144 22 9.17157 22 8.58579 21.4142C8 20.8284 8 19.8856 8 18C8 16.1144 8 15.1716 8.58579 14.5858C9.17157 14 10.1144 14 12 14C13.8856 14 14.8284 14 15.4142 14.5858C16 15.1716 16 16.1144 16 18C16 19.8856 16 20.8284 15.4142 21.4142C14.8284 22 13.8856 22 12 22ZM10.6936 15.7508C10.4333 15.4905 10.0112 15.4905 9.75082 15.7508C9.49047 16.0112 9.49047 16.4333 9.75082 16.6936L11.0572 18L9.75082 19.3064C9.49047 19.5667 9.49047 19.9888 9.75082 20.2492C10.0112 20.5095 10.4333 20.5095 10.6936 20.2492L12 18.9428L13.3064 20.2492C13.5667 20.5095 13.9888 20.5095 14.2492 20.2492C14.5095 19.9888 14.5095 19.5667 14.2492 19.3064L12.9428 18L14.2492 16.6936C14.5095 16.4333 14.5095 16.0112 14.2492 15.7508C13.9888 15.4905 13.5667 15.4905 13.3064 15.7508L12 17.0572L10.6936 15.7508Z"_q;
+		const QString cloudPath = u"M6.50001 18L6.50001 17.9105C6.49991 17.0449 6.49981 16.2512 6.58661 15.6056C6.6822 14.8946 6.90709 14.1432 7.52514 13.5251C8.14319 12.9071 8.89464 12.6822 9.6056 12.5866C10.2512 12.4998 11.0449 12.4999 11.9105 12.5H12.0895C12.9551 12.4999 13.7488 12.4998 14.3944 12.5866C15.1054 12.6822 15.8568 12.9071 16.4749 13.5251C17.0929 14.1432 17.3178 14.8946 17.4134 15.6056C17.4989 16.2417 17.5001 17.0215 17.5 17.8722C20.0726 17.3221 22 15.0599 22 12.3529C22 9.88113 20.393 7.78024 18.1551 7.01498C17.8371 4.19371 15.4159 2 12.4762 2C9.32028 2 6.7619 4.52827 6.7619 7.64706C6.7619 8.33687 6.88706 8.9978 7.11616 9.60887C6.8475 9.55673 6.56983 9.52941 6.28571 9.52941C3.91878 9.52941 2 11.4256 2 13.7647C2 16.1038 3.91878 18 6.28571 18L6.50001 18Z"_q;
+		const QString svg = QString(
+			"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>"
+			"<path fill='%1' d='%2'/>"
+			"<path fill='%3' fill-rule='evenodd' clip-rule='evenodd' d='%4'/>"
+			"</svg>").arg(cloudFill, cloudPath, badgeFill, badgePath);
+		QSvgRenderer renderer(svg.toUtf8());
+		renderer.render(&p, QRectF(0, 0, cloudDot->width(), cloudDot->height()));
 	}, cloudDot->lifetime());
 
 	const auto refreshCloudStatus = [=] {
@@ -1344,6 +1342,32 @@ void MainMenu::setupMenu() {
 	auto trackerTickCount = std::make_shared<int>(0);
 	auto lastSeenTrackerEventId = std::make_shared<int64_t>(-1);
 	refreshCloudStatus();
+	if (AyuSettings::getInstance().cloudSyncEnabled()
+		&& !AyuSettings::getInstance().cloudSyncUrl().trimmed().isEmpty()
+		&& !AyuSettings::getInstance().cloudSyncToken().trimmed().isEmpty()) {
+		const auto pullUrl = AyuSettings::getInstance().cloudSyncUrl().trimmed().toStdString();
+		const auto pullToken = AyuSettings::getInstance().cloudSyncToken().trimmed().toStdString();
+		const auto pullUserId = static_cast<long long>(_controller->session().userId().bare);
+		const auto pullSinceSeq = AyuSettings::getInstance().cloudSyncLastSeq();
+		crl::async([=] {
+			Ayu::GramSync::SyncBridge pullBridge(pullUrl, pullToken);
+			const auto stats = pullBridge.pullIntoAyuDatabase(pullUserId, pullSinceSeq);
+			if (stats.ok && stats.nextSeq > pullSinceSeq) {
+				crl::on_main([nextSeq = stats.nextSeq] {
+					AyuSettings::getInstance().setCloudSyncLastSeq(nextSeq);
+				});
+			}
+			const auto excluded = pullBridge.listExcludedChats();
+			if (!excluded.empty()) {
+				crl::on_main([excluded] {
+					auto &s = AyuSettings::getInstance();
+					for (const auto cid : excluded) {
+						s.addDeletedExcludedPeer(static_cast<int64>(cid));
+					}
+				});
+			}
+		});
+	}
 	_cloudHealthTimer.setCallback([=] {
 		refreshCloudStatus();
 		if (++(*trackerTickCount) % 5 == 0 && *cloudOnline && _cloudBridge) {
@@ -1375,7 +1399,7 @@ void MainMenu::setupMenu() {
 									}
 								}
 							}
-							Ui::Toast::Show(QString("🟢 %1 зашёл(ла) в сеть").arg(who));
+							Ui::Toast::Show(QString("%1 зашёл(ла) в сеть").arg(who));
 						}
 					}
 				}));
