@@ -164,6 +164,50 @@ impl GramSyncClient {
         })
     }
 
+    pub fn list_excluded_chats(&self) -> anyhow::Result<serde_json::Value> {
+        let url = format!("{}/api/v1/excluded-chats", self.base_url);
+        self.rt.block_on(async {
+            let resp = self
+                .http
+                .get(&url)
+                .bearer_auth(&self.auth_token)
+                .send()
+                .await?
+                .error_for_status()?;
+            Ok(resp.json::<serde_json::Value>().await?)
+        })
+    }
+
+    pub fn exclude_chat(&self, chat_id: i64, purge: bool) -> anyhow::Result<serde_json::Value> {
+        let url = format!("{}/api/v1/excluded-chats", self.base_url);
+        let body = serde_json::json!({ "chat_id": chat_id, "purge": purge });
+        self.rt.block_on(async {
+            let resp = self
+                .http
+                .post(&url)
+                .bearer_auth(&self.auth_token)
+                .json(&body)
+                .send()
+                .await?
+                .error_for_status()?;
+            Ok(resp.json::<serde_json::Value>().await?)
+        })
+    }
+
+    pub fn unexclude_chat(&self, chat_id: i64) -> anyhow::Result<serde_json::Value> {
+        let url = format!("{}/api/v1/excluded-chats?chat_id={}", self.base_url, chat_id);
+        self.rt.block_on(async {
+            let resp = self
+                .http
+                .delete(&url)
+                .bearer_auth(&self.auth_token)
+                .send()
+                .await?
+                .error_for_status()?;
+            Ok(resp.json::<serde_json::Value>().await?)
+        })
+    }
+
     pub fn list_online_tracker(&self, user_id: Option<i64>) -> anyhow::Result<serde_json::Value> {
         let url = match user_id {
             Some(uid) => format!("{}/api/v1/online-tracker?user_id={}", self.base_url, uid),
@@ -456,6 +500,51 @@ pub unsafe extern "C" fn gram_core_list_online_tracker_json(
     match client.list_online_tracker(uid) {
         Ok(v) => to_c_string(v.to_string()),
         Err(err) => to_c_string(serde_json::json!({ "error": err.to_string() }).to_string()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gram_core_list_excluded_chats_json(
+    client: *const GramSyncClient,
+) -> *mut c_char {
+    if client.is_null() {
+        return to_c_string(r#"{"error":"client not initialized"}"#.to_string());
+    }
+    let client = &*client;
+    match client.list_excluded_chats() {
+        Ok(v) => to_c_string(v.to_string()),
+        Err(err) => to_c_string(serde_json::json!({ "error": err.to_string() }).to_string()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gram_core_exclude_chat_json(
+    client: *const GramSyncClient,
+    chat_id: i64,
+    purge: bool,
+) -> *mut c_char {
+    if client.is_null() {
+        return to_c_string(r#"{"ok":false,"error":"client not initialized"}"#.to_string());
+    }
+    let client = &*client;
+    match client.exclude_chat(chat_id, purge) {
+        Ok(v) => to_c_string(v.to_string()),
+        Err(err) => to_c_string(serde_json::json!({ "ok": false, "error": err.to_string() }).to_string()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gram_core_unexclude_chat_json(
+    client: *const GramSyncClient,
+    chat_id: i64,
+) -> *mut c_char {
+    if client.is_null() {
+        return to_c_string(r#"{"ok":false,"error":"client not initialized"}"#.to_string());
+    }
+    let client = &*client;
+    match client.unexclude_chat(chat_id) {
+        Ok(v) => to_c_string(v.to_string()),
+        Err(err) => to_c_string(serde_json::json!({ "ok": false, "error": err.to_string() }).to_string()),
     }
 }
 
