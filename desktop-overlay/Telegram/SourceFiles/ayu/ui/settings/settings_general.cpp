@@ -5,6 +5,8 @@
 //
 // Copyright @Radolyn, 2026
 #include "ayu/ui/settings/settings_general.h"
+#include <QtGui/QClipboard>
+#include <QtGui/QGuiApplication>
 
 #include "lang_auto.h"
 #include "ayu/ayu_settings.h"
@@ -26,9 +28,13 @@
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/checkbox.h"
 #include "ui/widgets/fields/input_field.h"
+#include "ui/widgets/fields/password_input.h"
 #include <QtWidgets/QFileDialog>
 #include "ayu/features/gram_sync/gram_sync_bridge.h"
 #include "ayu/features/nexogram_utils.h"
+#include "boxes/reactions_settings_box.h"
+#include "data/data_message_reactions.h"
+#include "data/data_session.h"
 #include "data/data_peer_id.h"
 #include "main/main_session.h"
 #include "ui/wrap/vertical_layout.h"
@@ -550,7 +556,30 @@ void BuildCloudSync(SectionBuilder &builder, AyuSectionBuilder &ayu) {
 void BuildNexogramExtensions(SectionBuilder &builder, AyuSectionBuilder &ayu) {
 	auto *settings = &AyuSettings::getInstance();
 
-	builder.addSubsectionTitle(rpl::single(QString("Nexogram Расширения и Утилиты")));
+	builder.addSubsectionTitle(rpl::single(QString("Утилиты Nexogram")));
+
+	ayu.addSettingToggle({
+		.id = u"nexogram/autoCapitalize"_q,
+		.title = rpl::single(QString("Первая буква заглавная при наборе")),
+		.getter = &AyuSettings::autoCapitalize,
+		.setter = &AyuSettings::setAutoCapitalize,
+	});
+
+	if (const auto controller = builder.controller()) {
+		const auto favId = controller->session().data().reactions().favoriteId();
+		auto curFav = favId.emoji();
+		if (curFav.isEmpty()) curFav = favId.custom() ? u"✨"_q : u"❤️"_q;
+		auto favLabel = std::make_shared<rpl::variable<QString>>(curFav);
+		builder.addButton({
+			.id = u"nexogram/quickReaction"_q,
+			.title = rpl::single(QString("Быстрая реакция (все + Premium)")),
+			.st = &st::settingsButtonNoIcon,
+			.label = favLabel->value(),
+			.onClick = [=] {
+				controller->show(Box(ReactionsSettingsBox, controller));
+			},
+		});
+	}
 
 	auto whisperLabel = std::make_shared<rpl::variable<QString>>(
 		Ayu::NexogramUtils::IsWhisperReady()
@@ -686,13 +715,16 @@ void BuildNexogramExtensions(SectionBuilder &builder, AyuSectionBuilder &ayu) {
 		},
 	});
 
+	auto excludedLabel = std::make_shared<rpl::variable<QString>>(
+		QString::number(settings->deletedExcludedPeerIds().size()));
 	builder.addButton({
 		.id = u"nexogram/excludedDeleted"_q,
 		.title = rpl::single(QString("Чаты без сохранения удалёнок")),
 		.st = &st::settingsButtonNoIcon,
-		.label = rpl::single(QString("%1").arg(settings->deletedExcludedPeerIds().size())),
+		.label = excludedLabel->value(),
 		.onClick = [=] {
-			const auto ids = settings->deletedExcludedPeerIds();
+			const auto ids = AyuSettings::getInstance().deletedExcludedPeerIds();
+			*excludedLabel = QString::number(ids.size());
 			if (ids.empty()) {
 				Ui::Toast::Show(QString("Нет исключённых чатов (отключайте через ПКМ по чату -> AyuGram)"));
 				return;
@@ -705,12 +737,159 @@ void BuildNexogramExtensions(SectionBuilder &builder, AyuSectionBuilder &ayu) {
 						rpl::single(QString("Peer ID: %1 · Включить обратно").arg(id)),
 						st::settingsButtonNoIcon))->setClickedCallback([=] {
 							AyuSettings::getInstance().removeDeletedExcludedPeer(id);
+							*excludedLabel = QString::number(
+								AyuSettings::getInstance().deletedExcludedPeerIds().size());
 							Ui::Toast::Show(QString("Удалёнки для %1 снова включены").arg(id));
 							box->closeBox();
 						});
 				}
 				box->addButton(tr::lng_close(), [=] { box->closeBox(); });
 			}));
+		},
+	});
+
+	ayu.addToggle({
+		.id = u"nexogram/bypassNoForwards"_q,
+		.title = rpl::single(QString("Обход запрета сохранения (No-Forwards)")),
+		.getter = [] { return AyuSettings::getInstance().bypassNoForwards(); },
+		.setter = [](bool val) { AyuSettings::getInstance().setBypassNoForwards(val); },
+	});
+
+	builder.addSkip();
+	builder.addSubsectionTitle(rpl::single(QString("Скрытые чаты и мастер-пароль")));
+
+	auto lockStatusLabel = std::make_shared<rpl::variable<QString>>(
+		settings->hasChatLock()
+			? QString("Задан (%1 чатов)").arg(settings->lockedPeerIds().size())
+			: QString("Не задан"));
+
+	builder.addButton({
+		.id = u"nexogram/chatLockPassword"_q,
+		.title = rpl::single(QString("Мастер-пароль скрытых чатов")),
+		.st = &st::settingsButtonNoIcon,
+		.label = lockStatusLabel->value(),
+		.onClick = [=] {
+			Core::App().activeWindow()->show(Box([=](not_null<Ui::GenericBox*> box) {
+				box->setTitle(rpl::single(QString("Мастер-пароль скрытых чатов")));
+				box->addRow(object_ptr<Ui::FlatLabel>(
+					box,
+					rpl::single(QString("Введите пароль, который вы будете вводить в строку Поиска чатов для показа скрытых чатов (хранится только SHA-256 хэш с солью):")),
+					st::boxLabel));
+				const auto passField = box->addRow(object_ptr<Ui::InputField>(
+					box,
+					st::defaultInputField,
+					rpl::single(QString("Новый мастер-пароль"))));
+				const auto confirmField = box->addRow(object_ptr<Ui::InputField>(
+					box,
+					st::defaultInputField,
+					rpl::single(QString("Повторите пароль"))));
+				box->addButton(rpl::single(QString("Сохранить")), [=] {
+					const auto pass = passField->getLastText();
+					const auto confirm = confirmField->getLastText();
+					if (pass.size() < 3) {
+						Ui::Toast::Show(QString("Пароль должен быть не короче 3 символов"));
+						return;
+					}
+					if (pass != confirm) {
+						Ui::Toast::Show(QString("Пароли не совпадают"));
+						return;
+					}
+					const auto recoveryKey = Ayu::NexogramUtils::GenerateRecoveryKey();
+					const auto passHash = Ayu::NexogramUtils::HashPasswordWithSalt(pass);
+					const auto recHash = Ayu::NexogramUtils::HashPasswordWithSalt(recoveryKey);
+					AyuSettings::getInstance().setChatLockHashes(passHash, recHash);
+					*lockStatusLabel = QString("Задан (%1 чатов)")
+						.arg(AyuSettings::getInstance().lockedPeerIds().size());
+					box->closeBox();
+					Core::App().activeWindow()->show(Box([=](not_null<Ui::GenericBox*> rbox) {
+						rbox->setTitle(rpl::single(QString("Ключ восстановления (сохраните!)")));
+						rbox->addRow(object_ptr<Ui::FlatLabel>(
+							rbox,
+							rpl::single(QString("Этот ключ показывается ОДИН РАЗ. Он нужен для сброса мастер-пароля, если вы его забудете:\n\n%1").arg(recoveryKey)),
+							st::boxLabel));
+						rbox->addButton(rpl::single(QString("Скопировать и закрыть")), [=] {
+							QGuiApplication::clipboard()->setText(recoveryKey);
+							Ui::Toast::Show(QString("Ключ скопирован в буфер обмена"));
+							rbox->closeBox();
+						});
+					}));
+				});
+				if (AyuSettings::getInstance().hasChatLock()) {
+					box->addLeftButton(rpl::single(QString("Удалить пароль")), [=] {
+						AyuSettings::getInstance().clearChatLock();
+						*lockStatusLabel = QString("Не задан");
+						Ui::Toast::Show(QString("Мастер-пароль удалён, все чаты показаны"));
+						box->closeBox();
+					});
+				}
+				box->addButton(tr::lng_cancel(), [=] { box->closeBox(); });
+			}));
+		},
+	});
+
+	builder.addButton({
+		.id = u"nexogram/chatLockReset"_q,
+		.title = rpl::single(QString("Сбросить пароль по ключу восстановления")),
+		.st = &st::settingsButtonNoIcon,
+		.onClick = [=] {
+			if (!AyuSettings::getInstance().hasChatLock()) {
+				Ui::Toast::Show(QString("Мастер-пароль ещё не задан"));
+				return;
+			}
+			Core::App().activeWindow()->show(Box([=](not_null<Ui::GenericBox*> box) {
+				box->setTitle(rpl::single(QString("Сброс мастер-пароля")));
+				const auto keyField = box->addRow(object_ptr<Ui::InputField>(
+					box,
+					st::defaultInputField,
+					rpl::single(QString("Ключ NXG-XXXX-XXXX-XXXX"))));
+				const auto newPassField = box->addRow(object_ptr<Ui::InputField>(
+					box,
+					st::defaultInputField,
+					rpl::single(QString("Новый мастер-пароль"))));
+				box->addButton(rpl::single(QString("Сбросить")), [=] {
+					const auto key = keyField->getLastText().trimmed().toUpper();
+					const auto newPass = newPassField->getLastText();
+					if (!Ayu::NexogramUtils::VerifyPasswordHash(
+							key,
+							AyuSettings::getInstance().chatLockRecoveryHash())) {
+						Ui::Toast::Show(QString("Неверный ключ восстановления"));
+						return;
+					}
+					if (newPass.size() < 3) {
+						Ui::Toast::Show(QString("Новый пароль должен быть не короче 3 символов"));
+						return;
+					}
+					const auto newRec = Ayu::NexogramUtils::GenerateRecoveryKey();
+					AyuSettings::getInstance().setChatLockHashes(
+						Ayu::NexogramUtils::HashPasswordWithSalt(newPass),
+						Ayu::NexogramUtils::HashPasswordWithSalt(newRec));
+					QGuiApplication::clipboard()->setText(newRec);
+					Ui::Toast::Show(QString("Пароль обновлён! Новый ключ восстановления скопирован: %1").arg(newRec));
+					box->closeBox();
+				});
+				box->addButton(tr::lng_cancel(), [=] { box->closeBox(); });
+			}));
+		},
+	});
+
+	ayu.addToggle({
+		.id = u"nexogram/lockArchive"_q,
+		.title = rpl::single(QString("Скрывать Архив под пароль")),
+		.getter = [] { return AyuSettings::getInstance().lockArchive(); },
+		.setter = [](bool val) { AyuSettings::getInstance().setLockArchive(val); },
+	});
+
+	builder.addButton({
+		.id = u"nexogram/lockNow"_q,
+		.title = rpl::single(QString("Заблокировать скрытые чаты сейчас")),
+		.st = &st::settingsButtonNoIcon,
+		.onClick = [=] {
+			if (!AyuSettings::getInstance().hasChatLock()) {
+				Ui::Toast::Show(QString("Сначала задайте мастер-пароль"));
+				return;
+			}
+			AyuSettings::getInstance().setChatLockUnlocked(false);
+			Ui::Toast::Show(QString("Скрытые чаты снова скрыты"));
 		},
 	});
 }
@@ -727,6 +906,19 @@ const auto kMeta = BuildHelper({
 	BuildQoLToggles(builder, ayu);
 	builder.addSkip();
 	BuildCloudSync(builder, ayu);
+	builder.addSkip();
+	// moved to AyuUtilities
+	builder.addSkip();
+});
+
+const auto kUtilitiesMeta = BuildHelper({
+	.id = AyuUtilities::Id(),
+	.parentId = AyuMain::Id(),
+	.title = &tr::ayu_CategoryGeneral,
+	.icon = &st::menuIconManage,
+}, [](SectionBuilder &builder) {
+	auto ayu = AyuSectionBuilder(builder);
+
 	builder.addSkip();
 	BuildNexogramExtensions(builder, ayu);
 	builder.addSkip();
@@ -753,6 +945,29 @@ void AyuGeneral::setupContent() {
 
 Type AyuGeneralId() {
 	return AyuGeneral::Id();
+}
+
+// removed duplicate kUtilitiesMeta
+
+rpl::producer<QString> AyuUtilities::title() {
+	return rpl::single(QString("Утилиты"));
+}
+
+AyuUtilities::AyuUtilities(
+	QWidget *parent,
+	not_null<Window::SessionController*> controller)
+: Section(parent, controller) {
+	setupContent();
+}
+
+void AyuUtilities::setupContent() {
+	const auto content = Ui::CreateChild<Ui::VerticalLayout>(this);
+	build(content, kUtilitiesMeta.build);
+	Ui::ResizeFitChild(this, content);
+}
+
+Type AyuUtilitiesId() {
+	return AyuUtilities::Id();
 }
 
 } // namespace Settings
