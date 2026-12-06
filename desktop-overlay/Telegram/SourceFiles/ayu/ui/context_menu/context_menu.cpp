@@ -5,12 +5,17 @@
 //
 // Copyright @Radolyn, 2026
 #include "ayu/ui/context_menu/context_menu.h"
+#include "ayu/ui/video_circle_viewer.h"
 
 #include "ayu/features/gram_sync/gram_sync_bridge.h"
 #include "ayu/features/nexogram_utils.h"
 #include "ayu/libs/json.hpp"
+#include "data/data_file_origin.h"
 #include "ui/layers/generic_box.h"
+#include "ui/toast/toast.h"
 #include "ui/widgets/buttons.h"
+#include "styles/style_settings.h"
+#include "window/window_controller.h"
 #include <QtCore/QDateTime>
 #include <QtCore/QFile>
 #include <QtGui/QClipboard>
@@ -270,9 +275,6 @@ void AddAyuGramActions(PeerData *peerData,
 	const auto showFilters = settings.filtersEnabled()
 		&& (!user || user->isBot());
 	const auto saveDeletedMessages = settings.saveDeletedMessages();
-	if (!showFilters && !saveDeletedMessages) {
-		return;
-	}
 
 	const auto topic = peerData->isForum() && thread ? thread->asTopic() : nullptr;
 	const auto topicId = topic ? topic->rootId().bare : 0;
@@ -331,15 +333,49 @@ void AddAyuGramActions(PeerData *peerData,
 					[=]
 					{
 						auto &s = AyuSettings::getInstance();
-						if (s.isDeletedExcludedPeer(peerId)) {
-							s.removeDeletedExcludedPeer(peerId);
-							Ui::Toast::Show(QString("Удалёнки для этого чата включены"));
-						} else {
+						const bool nextExcluded = !s.isDeletedExcludedPeer(peerId);
+						if (nextExcluded) {
 							s.addDeletedExcludedPeer(peerId);
 							Ui::Toast::Show(QString("Удалёнки для этого чата отключены"));
+						} else {
+							s.removeDeletedExcludedPeer(peerId);
+							Ui::Toast::Show(QString("Удалёнки для этого чата включены"));
+						}
+						const auto url = s.cloudSyncUrl().trimmed().toStdString();
+						const auto token = s.cloudSyncToken().trimmed().toStdString();
+						if (!url.empty() && !token.empty()) {
+							const auto serverChatId = static_cast<int64_t>(getDialogIdFromPeer(peerData));
+							crl::async([url, token, serverChatId, nextExcluded] {
+								Ayu::GramSync::SyncBridge bridge(url, token);
+								bridge.setChatExcluded(serverChatId, nextExcluded, false);
+							});
 						}
 					},
 					isExcluded ? &st::menuIconCaptionHide : &st::menuIconCaptionShow);
+			}
+			{
+				const auto lockPeerId = static_cast<int64>(peerData->id.value);
+				const auto isLocked = AyuSettings::getInstance().isPeerLocked(lockPeerId);
+				addAction(
+					isLocked
+						? QString("Убрать чат из скрытых")
+						: QString("Скрыть чат под пароль"),
+					[=]
+					{
+						auto &s = AyuSettings::getInstance();
+						if (!s.hasChatLock()) {
+							Ui::Toast::Show(QString("Сначала задайте мастер-пароль в Настройки -> Утилиты"));
+							return;
+						}
+						const auto wasLocked = s.isPeerLocked(lockPeerId);
+						s.toggleLockedPeer(lockPeerId);
+						Ui::Toast::Show(wasLocked
+							? QString("Чат убран из скрытых")
+							: QString("Чат скрыт под пароль"));
+					},
+					isLocked ? &st::menuIconCaptionShow : &st::menuIconLock);
+			}
+			if (saveDeletedMessages) {
 				if (user && !user->isBot()) {
 					const auto uid = static_cast<int64_t>(user->id.value);
 					const auto uName = user->name().toStdString();
@@ -354,16 +390,17 @@ void AddAyuGramActions(PeerData *peerData,
 								return;
 							}
 							sessionController->show(Box([=](not_null<Ui::GenericBox*> box) {
+								box->setWidth(st::boxWideWidth);
 								box->setTitle(rpl::single(QString("Трекер онлайна (24/7)")));
-								const auto listLayout = box->verticalLayout()->add(
-									object_ptr<Ui::VerticalLayout>(box));
-								auto trackedFlag = std::make_shared<bool>(false);
-								auto toggleText = std::make_shared<rpl::variable<QString>>(
-									QString("Загрузка..."));
+								auto trackedServerState = std::make_shared<bool>(false);
+								auto trackedVar = std::make_shared<rpl::variable<bool>>(false);
 								const auto toggleBtn = box->addRow(object_ptr<Ui::SettingsButton>(
 									box,
-									toggleText->value(),
+									rpl::single(QString("Отслеживать онлайн 24/7")),
 									st::settingsButtonNoIcon));
+								toggleBtn->toggleOn(trackedVar->value());
+								const auto listLayout = box->verticalLayout()->add(
+									object_ptr<Ui::VerticalLayout>(box));
 
 								const auto reload = std::make_shared<Fn<void()>>();
 								*reload = [=] {
@@ -384,41 +421,91 @@ void AddAyuGramActions(PeerData *peerData,
 													}
 												}
 											}
-											*trackedFlag = isTracked;
-											*toggleText = isTracked
-												? QString("Отслеживание: Вкл (нажмите, чтобы выкл)")
-												: QString("Отслеживание: Выкл (нажмите, чтобы вкл)");
+											*trackedServerState = isTracked;
+											*trackedVar = isTracked;
+											int evCount = 0;
 											if (!j.is_discarded() && j.contains("events") && j["events"].is_array()) {
-												for (const auto &ev : j["events"]) {
-													const auto st = ev.value("status", std::string());
-													const auto ts = ev.value("observed_at_unix", 0LL);
-													const auto dt = QDateTime::fromSecsSinceEpoch(ts).toString("dd.MM HH:mm:ss");
-													const QString label = (st == "online")
-														? QString("🟢 %1 · Зашёл в сеть").arg(dt)
-														: QString("🔴 %1 · Вышел (%2)").arg(dt, QString::fromStdString(st));
+												struct RawEv { std::string st; int64_t ts; };
+												std::vector<RawEv> chron;
+												const auto &arr = j["events"];
+												chron.reserve(arr.size());
+												for (auto it = arr.rbegin(); it != arr.rend(); ++it) {
+													chron.push_back({
+														it->value("status", std::string()),
+														it->value("observed_at_unix", 0LL)
+													});
+												}
+												const auto formatDur = [](int64_t sec) {
+													if (sec < 0) sec = 0;
+													if (sec < 60) return QString("%1 сек").arg(sec);
+													const auto m = sec / 60;
+													const auto s = sec % 60;
+													if (m < 60) return QString("%1 мин %2 сек").arg(m).arg(s);
+													return QString("%1 ч %2 мин").arg(m / 60).arg(m % 60);
+												};
+												std::vector<QString> lines;
+												int64_t openOnlineTs = -1;
+												for (const auto &ev : chron) {
+													if (ev.st == "online") {
+														if (openOnlineTs < 0) {
+															openOnlineTs = ev.ts;
+														}
+													} else {
+														const auto dtOut = QDateTime::fromSecsSinceEpoch(ev.ts).toString("dd.MM HH:mm:ss");
+														if (openOnlineTs >= 0) {
+															const auto dtIn = QDateTime::fromSecsSinceEpoch(openOnlineTs).toString("HH:mm:ss");
+															const auto dur = formatDur(ev.ts - openOnlineTs);
+															lines.push_back(QString("В сети: %1 — %2 (%3)").arg(dtIn, dtOut, dur));
+															openOnlineTs = -1;
+														} else {
+															lines.push_back(QString("Вышел: %1 (%2)").arg(dtOut, QString::fromStdString(ev.st)));
+														}
+													}
+												}
+												if (openOnlineTs >= 0) {
+													const auto dtIn = QDateTime::fromSecsSinceEpoch(openOnlineTs).toString("dd.MM HH:mm:ss");
+													lines.push_back(QString("Сейчас в сети (с %1)").arg(dtIn));
+												}
+												for (auto it = lines.rbegin(); it != lines.rend(); ++it) {
 													listLayout->add(object_ptr<Ui::SettingsButton>(
 														listLayout,
-														rpl::single(label),
+														rpl::single(*it),
 														st::settingsButtonNoIcon));
+													++evCount;
 												}
+											}
+											if (evCount == 0) {
+												listLayout->add(object_ptr<Ui::FlatLabel>(
+													listLayout,
+													rpl::single(isTracked
+														? QString("Событий пока нет — появятся, когда контакт зайдёт или выйдет из сети.")
+														: QString("Включите переключатель выше, чтобы сервер начал записывать входы и выходы.")),
+													st::boxLabel));
 											}
 											listLayout->resizeToWidth(box->width());
 										}));
 									});
 								};
-								toggleBtn->setClickedCallback([=] {
-									const bool currently = *trackedFlag;
+								toggleBtn->toggledChanges() | rpl::on_next([=](bool enabled) {
+									if (enabled == *trackedServerState) {
+										return;
+									}
+									*trackedServerState = enabled;
 									crl::async([=] {
 										Ayu::GramSync::SyncBridge b(url, token);
-										const bool ok = currently ? b.untrackUser(uid) : b.trackUser(uid, uName);
+										const bool ok = enabled ? b.trackUser(uid, uName) : b.untrackUser(uid);
 										crl::on_main(crl::guard(box, [=] {
 											if (ok) {
+												Ui::Toast::Show(enabled
+													? QString("Трекинг онлайна включён")
+													: QString("Трекинг онлайна выключен"));
 												(*reload)();
 											}
 										}));
 									});
-								});
+								}, toggleBtn->lifetime());
 								(*reload)();
+								box->addButton(rpl::single(QString("Обновить")), [=] { (*reload)(); });
 								box->addButton(tr::lng_close(), [=] { box->closeBox(); });
 							}));
 						},
@@ -685,6 +772,15 @@ void AddUserMessagesAction(not_null<Ui::PopupMenu*> menu, HistoryItem *item) {
 void AddMessageDetailsAction(not_null<Ui::PopupMenu*> menu, HistoryItem *item) {
 	if (item && item->media() && item->media()->document()) {
 		const auto doc = item->media()->document();
+		if (doc->isVideoMessage()) {
+			menu->addAction(QString("Открыть кружок на весь экран"), [=] {
+				if (const auto w = Core::App().activeWindow()) {
+					if (const auto sc = w->sessionController()) {
+						Ayu::Ui::ShowVideoCircleViewer(sc, doc, item->fullId());
+					}
+				}
+			}, &st::menuIconShowInFolder);
+		}
 		if (doc->isVoiceMessage() || doc->isVideoMessage()) {
 			menu->addAction(QString("Расшифровать (Локально Whisper)"), [=] {
 				const auto localPath = doc->filepath(true);
@@ -723,7 +819,7 @@ void AddMessageDetailsAction(not_null<Ui::PopupMenu*> menu, HistoryItem *item) {
 									rpl::single(text),
 									st::boxLabel));
 								lbl->setSelectable(true);
-								box->addButton(QString("Копировать"), [=] {
+								box->addButton(rpl::single(QString("Копировать")), [=] {
 									QGuiApplication::clipboard()->setText(text);
 									Ui::Toast::Show(QString("Скопировано"));
 								});
