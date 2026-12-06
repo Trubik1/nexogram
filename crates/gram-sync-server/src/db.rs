@@ -109,6 +109,31 @@ impl SyncDb {
         .execute(&self.pool)
         .await?;
 
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS chat_metadata (
+                chat_id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                username TEXT NOT NULL DEFAULT '',
+                avatar_blob BLOB,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS excluded_chats (
+                chat_id INTEGER PRIMARY KEY,
+                excluded_at INTEGER NOT NULL DEFAULT 0
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
         Ok(())
     }
 
@@ -654,6 +679,156 @@ impl SyncDb {
             })
             .collect())
     }
+
+    pub async fn upsert_chat_metadata(
+        &self,
+        chat_id: i64,
+        title: &str,
+        username: &str,
+        avatar_blob: Option<&[u8]>,
+    ) -> Result<()> {
+        let now = Utc::now().timestamp();
+        sqlx::query(
+            r#"
+            INSERT INTO chat_metadata (chat_id, title, username, avatar_blob, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                title = CASE WHEN length(?2) > 0 THEN ?2 ELSE chat_metadata.title END,
+                username = CASE WHEN length(?3) > 0 THEN ?3 ELSE chat_metadata.username END,
+                avatar_blob = COALESCE(?4, chat_metadata.avatar_blob),
+                updated_at = ?5
+            "#,
+        )
+        .bind(chat_id)
+        .bind(title)
+        .bind(username)
+        .bind(avatar_blob)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn has_chat_metadata(&self, chat_id: i64) -> Result<bool> {
+        let row = sqlx::query("SELECT 1 FROM chat_metadata WHERE chat_id = ?1")
+            .bind(chat_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.is_some())
+    }
+
+    pub async fn get_chat_avatar(&self, chat_id: i64) -> Result<Option<Vec<u8>>> {
+        let row = sqlx::query("SELECT avatar_blob FROM chat_metadata WHERE chat_id = ?1")
+            .bind(chat_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.and_then(|r| r.get::<Option<Vec<u8>>, _>("avatar_blob")))
+    }
+
+    pub async fn is_chat_excluded(&self, chat_id: i64) -> Result<bool> {
+        let row = sqlx::query("SELECT 1 FROM excluded_chats WHERE chat_id = ?1")
+            .bind(chat_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.is_some())
+    }
+
+    pub async fn set_chat_excluded(&self, chat_id: i64, excluded: bool) -> Result<()> {
+        if excluded {
+            let now = Utc::now().timestamp();
+            sqlx::query(
+                "INSERT INTO excluded_chats (chat_id, excluded_at) VALUES (?1, ?2) ON CONFLICT(chat_id) DO NOTHING",
+            )
+            .bind(chat_id)
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        } else {
+            sqlx::query("DELETE FROM excluded_chats WHERE chat_id = ?1")
+                .bind(chat_id)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn list_excluded_chats(&self) -> Result<Vec<i64>> {
+        let rows = sqlx::query("SELECT chat_id FROM excluded_chats ORDER BY excluded_at DESC")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.into_iter().map(|r| r.get("chat_id")).collect())
+    }
+
+    pub async fn purge_chat_events(&self, chat_id: i64) -> Result<u64> {
+        let res = sqlx::query("DELETE FROM archived_events WHERE chat_id = ?1")
+            .bind(chat_id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM cached_messages WHERE chat_id = ?1")
+            .bind(chat_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn list_chat_summaries(&self) -> Result<Vec<ChatSummary>> {
+        let rows = sqlx::query(
+            r#"
+            WITH all_chats AS (
+                SELECT chat_id FROM archived_events
+                UNION
+                SELECT chat_id FROM excluded_chats
+            ),
+            agg AS (
+                SELECT
+                    chat_id,
+                    COUNT(*) AS event_count,
+                    MAX(observed_at) AS last_event_at
+                FROM archived_events
+                GROUP BY chat_id
+            )
+            SELECT
+                c.chat_id AS chat_id,
+                COALESCE(m.title, '') AS title,
+                COALESCE(m.username, '') AS username,
+                CASE WHEN m.avatar_blob IS NOT NULL AND length(m.avatar_blob) > 0 THEN 1 ELSE 0 END AS has_avatar,
+                CASE WHEN e.chat_id IS NOT NULL THEN 1 ELSE 0 END AS is_excluded,
+                COALESCE(a.event_count, 0) AS event_count,
+                COALESCE(a.last_event_at, '') AS last_event_at
+            FROM all_chats c
+            LEFT JOIN agg a ON a.chat_id = c.chat_id
+            LEFT JOIN chat_metadata m ON m.chat_id = c.chat_id
+            LEFT JOIN excluded_chats e ON e.chat_id = c.chat_id
+            ORDER BY COALESCE(a.last_event_at, '') DESC, c.chat_id ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| ChatSummary {
+                chat_id: r.get("chat_id"),
+                title: r.get("title"),
+                username: r.get("username"),
+                has_avatar: r.get::<i64, _>("has_avatar") != 0,
+                is_excluded: r.get::<i64, _>("is_excluded") != 0,
+                event_count: r.get("event_count"),
+                last_event_at: r.get("last_event_at"),
+            })
+            .collect())
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ChatSummary {
+    pub chat_id: i64,
+    pub title: String,
+    pub username: String,
+    pub has_avatar: bool,
+    pub is_excluded: bool,
+    pub event_count: i64,
+    pub last_event_at: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
