@@ -188,6 +188,7 @@ pub async fn run_watcher(
     cfg: ServerConfig,
     db: SyncDb,
     tg_connected: Arc<AtomicBool>,
+    tg_account: Arc<std::sync::Mutex<String>>,
     tx: broadcast::Sender<ArchivedMessageEvent>,
     status_tx: broadcast::Sender<crate::db::UserStatusEvent>,
 ) -> Result<()> {
@@ -234,6 +235,17 @@ pub async fn run_watcher(
                 "Telegram session is not authorized yet. Run `gram-sync-server --login` locally first."
             );
             return Ok(());
+        }
+
+        if let Ok(me) = client.get_me().await {
+            let acc = match me.username() {
+                Some(u) if !u.is_empty() => format!("@{} ({})", u, me.full_name()),
+                _ => format!("{} (ID {})", me.full_name(), me.id()),
+            };
+            if let Ok(mut guard) = tg_account.lock() {
+                *guard = acc.clone();
+            }
+            info!(account = %acc, "Authenticated Telegram account");
         }
 
         let vault_chat = resolve_vault_chat(&client, cfg.vault_channel_id).await;
