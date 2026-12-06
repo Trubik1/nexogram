@@ -85,6 +85,12 @@ public:
     /// Lists tracked users and status change events as JSON.
     [[nodiscard]] std::string listOnlineTrackerJson(int64_t userId = 0) const;
 
+    /// Fetches excluded chat IDs from the 24/7 Cloud Sync server.
+    [[nodiscard]] std::vector<int64_t> listExcludedChats() const;
+
+    /// Sets or clears chat exclusion on the 24/7 Cloud Sync server.
+    [[nodiscard]] bool setChatExcluded(int64_t chatId, bool excluded, bool purge = false) const;
+
     /// Exports local deleted/edited messages into a portable `.json` backup.
     [[nodiscard]] static bool exportLocalDatabaseToJson(
         const std::string &outPath,
