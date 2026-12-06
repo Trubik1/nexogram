@@ -88,6 +88,7 @@ pub struct AppState {
     pub db: SyncDb,
     pub auth_token: String,
     pub tg_connected: Arc<AtomicBool>,
+    pub tg_account: Arc<Mutex<String>>,
     pub tx: broadcast::Sender<ArchivedMessageEvent>,
     pub status_tx: broadcast::Sender<crate::db::UserStatusEvent>,
     pub sessions: Arc<Mutex<HashSet<String>>>,
@@ -107,12 +108,18 @@ impl AppState {
             db,
             auth_token,
             tg_connected,
+            tg_account: Arc::new(Mutex::new(String::new())),
             tx,
             status_tx,
             sessions: Arc::new(Mutex::new(HashSet::new())),
             rate_limiter: RateLimiter::new(),
             seq_counter: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    pub fn with_tg_account(mut self, tg_account: Arc<Mutex<String>>) -> Self {
+        self.tg_account = tg_account;
+        self
     }
 
     fn create_session(&self) -> String {
@@ -173,6 +180,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(dashboard_handler))
         .route("/health", get(health_handler))
+        .route("/api/v1/me", get(me_handler))
         .route("/api/v1/auth/login", post(login_handler))
         .route("/api/v1/auth/logout", post(logout_handler))
         .route("/api/v1/sync", get(sync_handler))
@@ -333,6 +341,24 @@ async fn logout_handler(
         HeaderValue::from_static("nexogram_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),
     );
     resp
+}
+
+async fn me_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let account = state
+        .tg_account
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "tg_connected": state.tg_connected.load(Ordering::Relaxed),
+        "account": account,
+    })))
 }
 
 async fn health_handler(
@@ -961,6 +987,20 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 }
 
+function fmtTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+}
+
+function fmtDateTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return esc(iso);
+  return d.toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
 function initials(title, chatId) {
   const t = (title || '').trim();
   if (!t) return String(chatId).slice(-2);
@@ -1034,9 +1074,12 @@ function showApp(health) {
   connectWs();
 }
 
+let tgAccountName = '';
+
 function applyHealth(h) {
   document.getElementById('tgDot').className = 'dot ' + (h.tg_connected ? 'on' : '');
-  document.getElementById('tgLabel').textContent = h.tg_connected ? 'TG: Online' : 'TG: Offline';
+  const base = h.tg_connected ? (tgAccountName || 'TG: Online') : 'TG: Offline';
+  document.getElementById('tgLabel').textContent = base;
   document.getElementById('cntPill').textContent = `${h.archived_count} событий`;
 }
 
@@ -1050,10 +1093,18 @@ async function refreshHealth() {
 }
 
 async function loadAllData() {
-  const [cr, sr] = await Promise.all([
+  const [cr, sr, mr] = await Promise.all([
     fetch('/api/v1/chats', { credentials: 'same-origin' }),
-    fetch('/api/v1/sync?since=0&limit=500', { credentials: 'same-origin' })
+    fetch('/api/v1/sync?since=0&limit=500', { credentials: 'same-origin' }),
+    fetch('/api/v1/me', { credentials: 'same-origin' })
   ]);
+  if (mr.ok) {
+    const md = await mr.json();
+    if (md.account) {
+      tgAccountName = md.account;
+      document.getElementById('tgLabel').textContent = md.tg_connected ? md.account : 'TG: Offline';
+    }
+  }
   if (cr.ok) chats = await cr.json();
   if (sr.ok) {
     const sd = await sr.json();
@@ -1089,7 +1140,7 @@ function renderChats() {
   }
   listEl.innerHTML = filtered.map(c => {
     const name = c.title || `Chat ${c.chat_id}`;
-    const time = c.last_event_at ? c.last_event_at.slice(11, 16) : '';
+    const time = fmtTime(c.last_event_at);
     const excl = c.is_excluded ? '<span class="badge-excl">ИСКЛ.</span>' : '';
     return `<div class="chat-item ${c.chat_id === selectedChatId ? 'active' : ''}" onclick="selectChat(${c.chat_id})">
       ${avatarHtml(c)}
@@ -1142,7 +1193,7 @@ function renderFeed() {
     const body = e.new_text
       ? `<div class="msg-old">${esc(e.text)}</div><div class="msg-body">${esc(e.new_text)}</div>`
       : `<div class="msg-body">${esc(e.text || '[медиа без текста]')}</div>`;
-    return `<div class="msg-card"><div class="msg-head"><span>${tag}${media}</span><span>${esc(e.observed_at.replace('T',' ').slice(0,19))}</span></div>${body}</div>`;
+    return `<div class="msg-card"><div class="msg-head"><span>${tag}${media}</span><span>${esc(fmtDateTime(e.observed_at))}</span></div>${body}</div>`;
   }).join('');
 }
 
