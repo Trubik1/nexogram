@@ -492,4 +492,38 @@ std::string SyncBridge::listOnlineTrackerJson(int64_t userId) const {
     return out;
 }
 
+extern "C" {
+    char* gram_core_list_excluded_chats_json(const GramSyncClient* client);
+    char* gram_core_exclude_chat_json(const GramSyncClient* client, int64_t chat_id, bool purge);
+    char* gram_core_unexclude_chat_json(const GramSyncClient* client, int64_t chat_id);
+}
+
+std::vector<int64_t> SyncBridge::listExcludedChats() const {
+    std::vector<int64_t> out;
+    if (!_client) return out;
+    char *raw = gram_core_list_excluded_chats_json(_client);
+    if (!raw) return out;
+    const auto parsed = nlohmann::json::parse(raw, nullptr, false);
+    gram_core_free_string(raw);
+    if (!parsed.is_discarded() && parsed.contains("chat_ids") && parsed["chat_ids"].is_array()) {
+        for (const auto &id : parsed["chat_ids"]) {
+            if (id.is_number_integer()) {
+                out.push_back(id.get<int64_t>());
+            }
+        }
+    }
+    return out;
+}
+
+bool SyncBridge::setChatExcluded(int64_t chatId, bool excluded, bool purge) const {
+    if (!_client) return false;
+    char *raw = excluded
+        ? gram_core_exclude_chat_json(_client, chatId, purge)
+        : gram_core_unexclude_chat_json(_client, chatId);
+    if (!raw) return false;
+    const auto parsed = nlohmann::json::parse(raw, nullptr, false);
+    gram_core_free_string(raw);
+    return !parsed.is_discarded() && parsed.value("ok", false);
+}
+
 } // namespace Ayu::GramSync
