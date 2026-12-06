@@ -270,6 +270,25 @@ public:
 	[[nodiscard]] bool isDeletedExcludedPeer(const int64 id) const { return _deletedExcludedPeerIds.contains(id); }
 	[[nodiscard]] const std::unordered_set<int64> &deletedExcludedPeerIds() const { return _deletedExcludedPeerIds; }
 
+	void addLockedPeer(int64 id);
+	void removeLockedPeer(int64 id);
+	void toggleLockedPeer(int64 id);
+	[[nodiscard]] bool isPeerLocked(const int64 id) const { return _lockedPeerIds.contains(id); }
+	[[nodiscard]] const std::unordered_set<int64> &lockedPeerIds() const { return _lockedPeerIds; }
+	[[nodiscard]] bool hasChatLock() const { return !_chatLockHash.isEmpty(); }
+	[[nodiscard]] const QString &chatLockHash() const { return _chatLockHash; }
+	[[nodiscard]] const QString &chatLockRecoveryHash() const { return _chatLockRecoveryHash; }
+	void setChatLockHashes(const QString &passwordHash, const QString &recoveryHash);
+	void clearChatLock();
+	[[nodiscard]] bool lockArchive() const { return _lockArchive.current(); }
+	void setLockArchive(bool val);
+	[[nodiscard]] rpl::producer<bool> lockArchiveValue() const { return _lockArchive.value(); }
+	[[nodiscard]] bool isChatLockUnlocked() const { return _chatLockUnlocked || !hasChatLock(); }
+	void setChatLockUnlocked(bool unlocked);
+	[[nodiscard]] rpl::producer<> chatLockChanges() const { return _chatLockChanges.events(); }
+	[[nodiscard]] bool isArchiveLockedNow() const { return hasChatLock() && lockArchive() && !isChatLockUnlocked(); }
+	[[nodiscard]] bool isPeerLockedNow(const int64 id) const { return hasChatLock() && !isChatLockUnlocked() && isPeerLocked(id); }
+
 	void validate();
 
 	[[nodiscard]] bool saveDeletedMessages() const { return _saveDeletedMessages.current(); }
@@ -358,6 +377,9 @@ public:
 	[[nodiscard]] int avatarCorners() const { return _avatarCorners.current(); }
 	[[nodiscard]] bool singleCornerRadius() const { return _singleCornerRadius.current(); }
 	[[nodiscard]] bool streamerMode() const { return _streamerMode.current(); }
+	[[nodiscard]] bool autoCapitalize() const { return _autoCapitalize.current(); }
+	[[nodiscard]] bool liquidGlassCompose() const { return _liquidGlassCompose.current(); }
+	[[nodiscard]] bool bypassNoForwards() const { return _bypassNoForwards.current(); }
 
 	void setSaveDeletedMessages(bool val);
 	void setSaveMessagesHistory(bool val);
@@ -445,6 +467,10 @@ public:
 	void setAvatarCorners(int val);
 	void setSingleCornerRadius(bool val);
 	void setStreamerMode(bool val);
+	void setAutoCapitalize(bool val);
+	void setLiquidGlassCompose(bool val);
+	void setBypassNoForwards(bool val);
+	[[nodiscard]] rpl::producer<bool> bypassNoForwardsValue() const { return _bypassNoForwards.value(); }
 
 	[[nodiscard]] rpl::producer<bool> useGlobalGhostModeValue() const { return _useGlobalGhostMode.value(); }
 	[[nodiscard]] rpl::producer<bool> useGlobalGhostModeChanges() const { return _useGlobalGhostMode.changes(); }
@@ -729,6 +755,16 @@ private:
 	rpl::variable<int> _avatarCorners = 23;
 	rpl::variable<bool> _singleCornerRadius = false;
 	rpl::variable<bool> _streamerMode = false;
+	rpl::variable<bool> _autoCapitalize = false;
+	rpl::variable<bool> _liquidGlassCompose = false;
+	rpl::variable<bool> _bypassNoForwards = true;
+
+	std::unordered_set<int64> _lockedPeerIds;
+	QString _chatLockHash;
+	QString _chatLockRecoveryHash;
+	rpl::variable<bool> _lockArchive = false;
+	bool _chatLockUnlocked = false;
+	rpl::event_stream<> _chatLockChanges;
 
 	rpl::variable<bool> _cloudSyncEnabled = true;
 	rpl::variable<QString> _cloudSyncUrl;
