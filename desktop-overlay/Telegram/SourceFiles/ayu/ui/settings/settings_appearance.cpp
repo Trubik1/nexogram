@@ -22,6 +22,7 @@
 #include "settings/sections/settings_chat.h"
 #include "settings/settings_common.h"
 #include "ui/boxes/single_choice_box.h"
+#include "ui/toast/toast.h"
 #include "styles/style_ayu_icons.h"
 #include "styles/style_ayu_styles.h"
 #include "styles/style_dialogs.h"
@@ -409,6 +410,7 @@ void BuildNexogramCustomization(SectionBuilder &builder, AyuSectionBuilder &ayu)
 							s.setAvatarCorners(16);
 							s.setRemoveMessageTail(true);
 							s.setShowMessageSeconds(true);
+							s.setLiquidGlassCompose(true);
 						} else if (idx == 1) {
 							s.setMessageBubbleRadius(16);
 							s.setSingleCornerRadius(false);
@@ -506,6 +508,12 @@ void BuildNexogramCustomization(SectionBuilder &builder, AyuSectionBuilder &ayu)
 		.title = rpl::single(QString("Показывать время с секундами")),
 		.getter = &AyuSettings::showMessageSeconds,
 		.setter = &AyuSettings::setShowMessageSeconds,
+	});
+	ayu.addSettingToggle({
+		.id = u"nexogram/liquidGlassCompose"_q,
+		.title = rpl::single(QString("Liquid Glass панель ввода")),
+		.getter = &AyuSettings::liquidGlassCompose,
+		.setter = &AyuSettings::setLiquidGlassCompose,
 	});
 
 	ayu.addSectionDivider();
