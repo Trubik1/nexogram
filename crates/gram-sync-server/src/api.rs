@@ -1292,7 +1292,7 @@ async function loadAllData() {
   }
   if (cr.ok) chats = await cr.json();
   const visible = chats.filter(c => filterMode === 'excluded' ? c.is_excluded : !c.is_excluded);
-  if ((selectedChatId === null || !visible.some(c => c.chat_id === selectedChatId)) && visible.length > 0) {
+  if ((selectedChatId === null || !chats.some(c => c.chat_id === selectedChatId)) && visible.length > 0) {
     selectedChatId = visible[0].chat_id;
   }
   renderChats();
@@ -1428,14 +1428,17 @@ function renderFeed() {
     const tag = isDel ? '<span class="tag-del">УДАЛЕНО</span>' : '<span class="tag-edit">ИЗМЕНЕНО</span>';
     const mediaKind = e.vault_media ? e.vault_media.media_kind : '';
     const media = e.vault_media ? ` · 📎 ${esc(mediaKind)}` : '';
-    const isVisualMedia = mediaKind === 'photo' || mediaKind === 'sticker' || mediaKind === 'image';
-    const mediaHtml = isVisualMedia
-      ? `<div class="msg-media"><img class="msg-media-img" src="/api/v1/media/${e.chat_id}/${e.message_id}" loading="lazy" alt="" onerror="this.parentElement.style.display='none'" onclick="openLightbox(this.src)" /></div>`
-      : '';
     const hasText = Boolean((e.text && e.text.length) || (e.new_text && e.new_text.length));
+    const isVisualMedia = mediaKind === 'photo' || mediaKind === 'sticker' || mediaKind === 'image' || !hasText;
+    const mediaHtml = isVisualMedia
+      ? `<div class="msg-media"><img class="msg-media-img" src="/api/v1/media/${e.chat_id}/${e.message_id}" loading="lazy" alt="" onerror="this.parentElement.style.display='none';const fb=this.parentElement.nextElementSibling;if(fb&&fb.classList.contains('msg-fallback'))fb.classList.remove('hidden');" onclick="openLightbox(this.src)" /></div>`
+      : '';
+    const fallbackHtml = !hasText
+      ? `<div class="msg-body msg-fallback ${isVisualMedia ? 'hidden' : ''}" style="color:var(--muted)">📎 Медиафайл</div>`
+      : '';
     const body = e.new_text
       ? `<div class="msg-old">${esc(e.text)}</div><div class="msg-body">${esc(e.new_text)}</div>`
-      : (hasText ? `<div class="msg-body">${esc(e.text)}</div>` : (isVisualMedia ? '' : `<div class="msg-body">[медиа без текста]</div>`));
+      : (hasText ? `<div class="msg-body">${esc(e.text)}</div>` : fallbackHtml);
     return `<div class="msg-card"><div class="msg-head"><span>${tag}${media}</span><span>${esc(fmtDateTime(e.observed_at))}</span></div>${mediaHtml}${body}</div>`;
   }).join('');
 }
