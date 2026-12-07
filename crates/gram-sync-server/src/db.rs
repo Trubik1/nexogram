@@ -317,7 +317,18 @@ impl SyncDb {
             }),
             _ => None,
         };
-        let vault_media = vault_media.or(cached_vault);
+        let mut vault_media = vault_media.or(cached_vault);
+        if vault_media.is_none() {
+            if let Ok(Some((mime, _))) = self.get_message_media(resolved_chat_id, message_id).await {
+                let kind = if mime == "image/webp" { "sticker" } else { "photo" };
+                vault_media = Some(VaultMediaRef {
+                    vault_chat_id: resolved_chat_id,
+                    vault_message_id: message_id,
+                    media_kind: kind.to_string(),
+                    file_name: None,
+                });
+            }
+        }
 
         let (v_chat, v_msg, v_kind, v_name) = match &vault_media {
             Some(v) => (
@@ -462,12 +473,58 @@ impl SyncDb {
             return Ok(None);
         }
 
+        let mut vault_media: Option<VaultMediaRef> = None;
+        if let Ok(Some(row)) = sqlx::query(
+            "SELECT vault_chat_id, vault_message_id, media_kind, file_name FROM cached_messages WHERE chat_id = ?1 AND message_id = ?2",
+        )
+        .bind(item.chat_id)
+        .bind(item.message_id)
+        .fetch_optional(&self.pool)
+        .await
+        {
+            if let (Some(vc), Some(vm), Some(mk)) = (
+                row.get::<Option<i64>, _>("vault_chat_id"),
+                row.get::<Option<i32>, _>("vault_message_id"),
+                row.get::<Option<String>, _>("media_kind"),
+            ) {
+                vault_media = Some(VaultMediaRef {
+                    vault_chat_id: vc,
+                    vault_message_id: vm,
+                    media_kind: mk,
+                    file_name: row.get("file_name"),
+                });
+            }
+        }
+        if vault_media.is_none() {
+            if let Ok(Some((mime, _))) = self.get_message_media(item.chat_id, item.message_id).await {
+                let kind = if mime == "image/webp" { "sticker" } else { "photo" };
+                vault_media = Some(VaultMediaRef {
+                    vault_chat_id: item.chat_id,
+                    vault_message_id: item.message_id,
+                    media_kind: kind.to_string(),
+                    file_name: None,
+                });
+            }
+        }
+
+        let (v_chat, v_msg, v_kind, v_name) = match &vault_media {
+            Some(v) => (
+                Some(v.vault_chat_id),
+                Some(v.vault_message_id),
+                Some(v.media_kind.clone()),
+                v.file_name.clone(),
+            ),
+            None => (None, None, None, None),
+        };
+
         let observed_at = Utc::now();
         let res = sqlx::query(
             r#"
             INSERT INTO archived_events (
-                chat_id, message_id, sender_id, kind, text, new_text, message_date, observed_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                chat_id, message_id, sender_id, kind, text, new_text,
+                vault_chat_id, vault_message_id, media_kind, file_name,
+                message_date, observed_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
             "#,
         )
         .bind(item.chat_id)
@@ -476,6 +533,10 @@ impl SyncDb {
         .bind(kind_str)
         .bind(&item.text)
         .bind(&item.new_text)
+        .bind(v_chat)
+        .bind(v_msg)
+        .bind(v_kind)
+        .bind(v_name)
         .bind(item.message_date.to_rfc3339())
         .bind(observed_at.to_rfc3339())
         .execute(&self.pool)
@@ -489,7 +550,7 @@ impl SyncDb {
             kind: item.kind,
             text: item.text.clone(),
             new_text: item.new_text.clone(),
-            vault_media: None,
+            vault_media,
             message_date: item.message_date,
             observed_at,
         }))
