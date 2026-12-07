@@ -176,6 +176,27 @@ pub struct ExcludedChatQuery {
     pub chat_id: i64,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct BulkExcludeRequest {
+    #[serde(default)]
+    pub chat_ids: Vec<i64>,
+    #[serde(default = "default_true")]
+    pub exclude: bool,
+    #[serde(default)]
+    pub purge: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, serde::Serialize, Deserialize)]
+pub struct BackupPayload {
+    pub events: Vec<ArchivedMessageEvent>,
+    #[serde(default)]
+    pub excluded_chats: Vec<i64>,
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(dashboard_handler))
@@ -187,12 +208,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/push", post(push_handler))
         .route("/api/v1/chats", get(list_chats_handler))
         .route("/api/v1/chats/:id/avatar", get(chat_avatar_handler))
+        .route("/api/v1/chats/:id/events", get(chat_events_handler))
         .route(
             "/api/v1/excluded-chats",
             get(list_excluded_chats_handler)
                 .post(add_excluded_chat_handler)
                 .delete(remove_excluded_chat_handler),
         )
+        .route("/api/v1/excluded-chats/bulk", post(bulk_excluded_chats_handler))
+        .route("/api/v1/backup", get(backup_handler))
+        .route("/api/v1/backup/restore", post(restore_backup_handler))
         .route(
             "/api/v1/schedule-online",
             get(list_scheduled_online_handler)
@@ -480,6 +505,92 @@ async fn remove_excluded_chat_handler(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn chat_events_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(chat_id): Path<i64>,
+) -> Result<Json<Vec<ArchivedMessageEvent>>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let events = state
+        .db
+        .fetch_chat_events(chat_id, 300)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(events))
+}
+
+async fn bulk_excluded_chats_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<BulkExcludeRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let purged = state
+        .db
+        .bulk_set_excluded(&body.chat_ids, body.exclude, body.purge)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "count": body.chat_ids.len(),
+        "purged": purged,
+    })))
+}
+
+async fn backup_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let events = state
+        .db
+        .fetch_all_events_for_backup()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let excluded_chats = state
+        .db
+        .list_excluded_chats()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let payload = BackupPayload {
+        events,
+        excluded_chats,
+    };
+    let json = serde_json::to_vec(&payload).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut resp = Response::new(Body::from(json));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"nexogram_backup.json\""),
+    );
+    Ok(resp)
+}
+
+async fn restore_backup_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<BackupPayload>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let restored = state
+        .db
+        .restore_backup(&payload.events, &payload.excluded_chats)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": true, "restored": restored })))
 }
 
 async fn sync_handler(
@@ -837,12 +948,33 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   .chat-item:hover { background: rgba(255,255,255,0.05); }
   .chat-item.active { background: var(--accent-soft); border-color: rgba(0,136,255,0.35); }
   .avatar {
-    width: 44px; height: 44px; border-radius: 50%; flex-shrink: 0; object-fit: cover;
+    position: relative;
+    width: 44px; height: 44px; border-radius: 50%; flex-shrink: 0;
     display: flex; align-items: center; justify-content: center; font-weight: 700;
     font-size: 16px; color: #fff; background: linear-gradient(135deg, #0088FF, #5E5CE6);
     overflow: hidden;
   }
-  .avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .avatar img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; z-index: 2; }
+  .toggle-wrap {
+    display: inline-flex; align-items: center; gap: 10px; padding: 6px 12px;
+    border-radius: 14px; background: var(--glass); border: 1px solid var(--border);
+    cursor: pointer; user-select: none; font-size: 13px; font-weight: 600;
+  }
+  .switch {
+    position: relative; width: 42px; height: 24px; border-radius: 999px;
+    background: rgba(255,255,255,0.18); transition: background .2s;
+  }
+  .switch.on { background: var(--accent); }
+  .switch::after {
+    content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px;
+    border-radius: 50%; background: #fff; transition: transform .2s;
+  }
+  .switch.on::after { transform: translateX(18px); }
+  .bulk-bar {
+    display: flex; gap: 6px; flex-wrap: wrap; padding: 8px; border-radius: 12px;
+    background: rgba(0, 136, 255, 0.10); border: 1px solid rgba(0, 136, 255, 0.25);
+  }
+  .chat-check { width: 16px; height: 16px; accent-color: var(--accent); flex-shrink: 0; }
   .chat-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
   .chat-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
   .chat-name { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -925,6 +1057,9 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       <span class="pill"><span id="tgDot" class="dot"></span><span id="tgLabel">TG: ...</span></span>
       <span id="cntPill" class="pill">0 событий</span>
       <span id="wsPill" class="pill">WS: ...</span>
+      <button class="btn-ghost" onclick="downloadBackup()">Бэкап БД</button>
+      <button class="btn-ghost" onclick="document.getElementById('restoreFile').click()">Восстановить</button>
+      <input id="restoreFile" type="file" accept=".json" class="hidden" onchange="restoreBackup(event)">
       <button class="btn-ghost" onclick="doLogout()">Выйти</button>
     </div>
   </div>
@@ -935,6 +1070,12 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       <div class="filter-row">
         <button id="fAll" class="chip active" onclick="setFilter('all')">Все чаты</button>
         <button id="fExcl" class="chip" onclick="setFilter('excluded')">Исключённые</button>
+        <button id="bulkToggleBtn" class="chip" onclick="toggleBulkMode()">Выбрать</button>
+      </div>
+      <div id="bulkBar" class="bulk-bar hidden">
+        <button class="btn-ghost" style="flex:1;padding:6px 8px;font-size:12px" onclick="selectAllFiltered()">Все</button>
+        <button class="btn-danger" style="flex:1;padding:6px 8px;font-size:12px" onclick="bulkExclude(false)">Исключить</button>
+        <button class="btn-danger" style="flex:1;padding:6px 8px;font-size:12px" onclick="bulkExclude(true)">Очистить</button>
       </div>
       <div id="chatList" class="chat-list"></div>
     </div>
@@ -948,7 +1089,10 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
           </div>
         </div>
         <div class="chat-header-actions">
-          <button id="exclBtn" onclick="toggleExcludeSelected()"></button>
+          <div class="toggle-wrap" onclick="toggleExcludeSelected()">
+            <span id="exclLabel">Сохранять удалёнки</span>
+            <div id="exclSwitch" class="switch on"></div>
+          </div>
           <button class="btn-ghost" onclick="purgeSelected()">Очистить</button>
         </div>
       </div>
@@ -1092,10 +1236,12 @@ async function refreshHealth() {
   } catch {}
 }
 
+let bulkMode = false;
+let bulkSelected = new Set();
+
 async function loadAllData() {
-  const [cr, sr, mr] = await Promise.all([
+  const [cr, mr] = await Promise.all([
     fetch('/api/v1/chats', { credentials: 'same-origin' }),
-    fetch('/api/v1/sync?since=0&limit=500', { credentials: 'same-origin' }),
     fetch('/api/v1/me', { credentials: 'same-origin' })
   ]);
   if (mr.ok) {
@@ -1106,14 +1252,24 @@ async function loadAllData() {
     }
   }
   if (cr.ok) chats = await cr.json();
-  if (sr.ok) {
-    const sd = await sr.json();
-    events = sd.events || [];
-  }
-  if (selectedChatId === null && chats.length > 0) {
-    selectedChatId = chats[0].chat_id;
+  const visible = chats.filter(c => filterMode === 'excluded' ? c.is_excluded : !c.is_excluded);
+  if ((selectedChatId === null || !visible.some(c => c.chat_id === selectedChatId)) && visible.length > 0) {
+    selectedChatId = visible[0].chat_id;
   }
   renderChats();
+  if (selectedChatId !== null) {
+    await loadChatEvents(selectedChatId);
+  } else {
+    events = [];
+    renderFeed();
+  }
+}
+
+async function loadChatEvents(chatId) {
+  const r = await fetch(`/api/v1/chats/${chatId}/events`, { credentials: 'same-origin' });
+  if (r.ok) {
+    events = await r.json();
+  }
   renderFeed();
 }
 
@@ -1124,16 +1280,54 @@ function setFilter(mode) {
   renderChats();
 }
 
-function renderChats() {
+function toggleBulkMode() {
+  bulkMode = !bulkMode;
+  if (!bulkMode) bulkSelected.clear();
+  document.getElementById('bulkToggleBtn').classList.toggle('active', bulkMode);
+  document.getElementById('bulkBar').classList.toggle('hidden', !bulkMode);
+  renderChats();
+}
+
+function getFilteredChats() {
   const q = (document.getElementById('searchBox').value || '').toLowerCase();
-  const listEl = document.getElementById('chatList');
-  const filtered = chats.filter(c => {
+  return chats.filter(c => {
+    if (filterMode === 'all' && c.is_excluded) return false;
     if (filterMode === 'excluded' && !c.is_excluded) return false;
     if (!q) return true;
     return (c.title || '').toLowerCase().includes(q)
       || (c.username || '').toLowerCase().includes(q)
       || String(c.chat_id).includes(q);
   });
+}
+
+function selectAllFiltered() {
+  getFilteredChats().forEach(c => bulkSelected.add(c.chat_id));
+  renderChats();
+}
+
+function toggleBulkItem(id, ev) {
+  ev.stopPropagation();
+  if (bulkSelected.has(id)) bulkSelected.delete(id);
+  else bulkSelected.add(id);
+}
+
+async function bulkExclude(purge) {
+  const ids = Array.from(bulkSelected);
+  if (!ids.length) return;
+  if (purge && !confirm(`Очистить все удалёнки в ${ids.length} чатах?`)) return;
+  await fetch('/api/v1/excluded-chats/bulk', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_ids: ids, exclude: true, purge })
+  });
+  bulkSelected.clear();
+  toggleBulkMode();
+  await loadAllData();
+}
+
+function renderChats() {
+  const listEl = document.getElementById('chatList');
+  const filtered = getFilteredChats();
   if (!filtered.length) {
     listEl.innerHTML = '<div style="padding:16px;color:var(--muted);font-size:13px;text-align:center">Чаты не найдены</div>';
     return;
@@ -1142,7 +1336,9 @@ function renderChats() {
     const name = c.title || `Chat ${c.chat_id}`;
     const time = fmtTime(c.last_event_at);
     const excl = c.is_excluded ? '<span class="badge-excl">ИСКЛ.</span>' : '';
+    const chk = bulkMode ? `<input class="chat-check" type="checkbox" ${bulkSelected.has(c.chat_id) ? 'checked' : ''} onclick="toggleBulkItem(${c.chat_id}, event)">` : '';
     return `<div class="chat-item ${c.chat_id === selectedChatId ? 'active' : ''}" onclick="selectChat(${c.chat_id})">
+      ${chk}
       ${avatarHtml(c)}
       <div class="chat-meta">
         <div class="chat-top"><span class="chat-name">${esc(name)}</span><span class="chat-time">${esc(time)}</span></div>
@@ -1152,10 +1348,10 @@ function renderChats() {
   }).join('');
 }
 
-function selectChat(id) {
+async function selectChat(id) {
   selectedChatId = id;
   renderChats();
-  renderFeed();
+  await loadChatEvents(id);
 }
 
 function renderFeed() {
@@ -1164,6 +1360,7 @@ function renderFeed() {
   const chat = chats.find(c => c.chat_id === selectedChatId);
   if (!chat) {
     hdr.classList.add('hidden');
+    feed.innerHTML = '<div style="color:var(--muted);margin:auto;text-align:center">Выберите чат слева</div>';
     return;
   }
   hdr.classList.remove('hidden');
@@ -1171,13 +1368,14 @@ function renderFeed() {
   document.getElementById('hdrTitle').textContent = chat.title || `Chat ${chat.chat_id}`;
   document.getElementById('hdrSub').textContent = (chat.username ? `@${chat.username} · ` : '') + `ID: ${chat.chat_id}`;
 
-  const exclBtn = document.getElementById('exclBtn');
+  const sw = document.getElementById('exclSwitch');
+  const lbl = document.getElementById('exclLabel');
   if (chat.is_excluded) {
-    exclBtn.className = 'btn-ok';
-    exclBtn.textContent = 'Включить сохранение удалёнок';
+    sw.classList.remove('on');
+    lbl.textContent = 'Не сохранять';
   } else {
-    exclBtn.className = 'btn-danger';
-    exclBtn.textContent = 'Не сохранять удалёнки';
+    sw.classList.add('on');
+    lbl.textContent = 'Сохранять удалёнки';
   }
 
   const q = (document.getElementById('searchBox').value || '').toLowerCase();
@@ -1221,6 +1419,28 @@ async function purgeSelected() {
     body: JSON.stringify({ chat_id: selectedChatId, purge: true })
   });
   await loadAllData();
+}
+
+async function downloadBackup() {
+  window.location.href = '/api/v1/backup';
+}
+
+async function restoreBackup(ev) {
+  const file = ev.target.files[0];
+  if (!file) return;
+  const text = await file.text();
+  const r = await fetch('/api/v1/backup/restore', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: text
+  });
+  if (r.ok) {
+    const d = await r.json();
+    alert(`Восстановлено событий: ${d.restored}`);
+    await loadAllData();
+  } else {
+    alert('Ошибка восстановления бэкапа');
+  }
 }
 
 function connectWs() {
