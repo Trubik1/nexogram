@@ -140,6 +140,65 @@ async fn resolve_vault_chat(client: &Client, vault_channel_id: Option<i64>) -> O
     None
 }
 
+async fn maybe_cache_media_bytes(
+    client: &Client,
+    db: &SyncDb,
+    msg: &Message,
+) -> Option<(&'static str, Option<String>)> {
+    let media = msg.media()?;
+    let (media_kind, file_name, mime_type): (&'static str, Option<String>, &str) = match &media {
+        Media::Photo(_) => ("photo", None, "image/jpeg"),
+        Media::Document(doc) => {
+            let mime = doc.mime_type().unwrap_or("");
+            if !mime.starts_with("image/") || doc.size() > 2 * 1024 * 1024 {
+                return None;
+            }
+            let name = doc.name();
+            let fnm = if name.is_empty() { None } else { Some(name.to_string()) };
+            let owned_mime = if mime == "image/png" {
+                "image/png"
+            } else if mime == "image/webp" {
+                "image/webp"
+            } else if mime == "image/gif" {
+                "image/gif"
+            } else {
+                "image/jpeg"
+            };
+            ("photo", fnm, owned_mime)
+        }
+        Media::Sticker(st) => {
+            let mime = st.document.mime_type().unwrap_or("");
+            if mime != "image/webp" || st.document.size() > 1024 * 1024 {
+                return None;
+            }
+            ("sticker", None, "image/webp")
+        }
+        _ => return None,
+    };
+
+    let downloadable = grammers_client::types::Downloadable::Media(media);
+    let mut iter = client.iter_download(&downloadable);
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = iter.next().await {
+        if buf.len() + chunk.len() > 2 * 1024 * 1024 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    if buf.is_empty() {
+        return None;
+    }
+
+    if let Err(err) = db
+        .save_message_media(msg.chat().id(), msg.id(), mime_type, &buf)
+        .await
+    {
+        warn!(?err, msg_id = msg.id(), "Failed to save cached message media");
+        return None;
+    }
+    Some((media_kind, file_name))
+}
+
 async fn maybe_archive_media(
     client: &Client,
     vault_chat: Option<&Chat>,
@@ -324,13 +383,26 @@ pub async fn run_watcher(
                         continue;
                     }
                     let sender_id = msg.sender().map(|s| s.id()).unwrap_or(0);
-                    let vault_ref = maybe_archive_media(
+                    let mut vault_ref = maybe_archive_media(
                         &client,
                         vault_chat.as_ref(),
                         &msg,
                         cfg.vault_archive_all,
                     )
                     .await;
+
+                    if let Some((media_kind, file_name)) =
+                        maybe_cache_media_bytes(&client, &db, &msg).await
+                    {
+                        if vault_ref.is_none() {
+                            vault_ref = Some(VaultMediaRef {
+                                vault_chat_id: chat_id,
+                                vault_message_id: msg.id(),
+                                media_kind: media_kind.to_string(),
+                                file_name,
+                            });
+                        }
+                    }
 
                     if let Err(err) = db
                         .cache_message(
