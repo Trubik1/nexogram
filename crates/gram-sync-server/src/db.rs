@@ -790,6 +790,152 @@ impl SyncDb {
             })
             .collect())
     }
+
+    pub async fn fetch_chat_events(
+        &self,
+        chat_id: i64,
+        limit: i64,
+    ) -> Result<Vec<ArchivedMessageEvent>> {
+        let lim = limit.clamp(1, 500);
+        let rows = sqlx::query(
+            r#"
+            SELECT seq, chat_id, message_id, sender_id, kind, text, new_text,
+                   vault_chat_id, vault_message_id, media_kind, file_name,
+                   message_date, observed_at
+            FROM archived_events
+            WHERE chat_id = ?1
+            ORDER BY seq DESC
+            LIMIT ?2
+            "#,
+        )
+        .bind(chat_id)
+        .bind(lim)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            let kind_str: String = row.get("kind");
+            let kind = match kind_str.as_str() {
+                "edited" => MessageEventKind::Edited,
+                _ => MessageEventKind::Deleted,
+            };
+            let vault_chat_id: Option<i64> = row.get("vault_chat_id");
+            let vault_message_id: Option<i32> = row.get("vault_message_id");
+            let media_kind: Option<String> = row.get("media_kind");
+            let file_name: Option<String> = row.get("file_name");
+            let vault_media = match (vault_chat_id, vault_message_id, media_kind) {
+                (Some(vc), Some(vm), Some(mk)) => Some(VaultMediaRef {
+                    vault_chat_id: vc,
+                    vault_message_id: vm,
+                    media_kind: mk,
+                    file_name,
+                }),
+                _ => None,
+            };
+            let msg_date_str: String = row.get("message_date");
+            let obs_str: String = row.get("observed_at");
+            events.push(ArchivedMessageEvent {
+                seq: row.get("seq"),
+                chat_id: row.get("chat_id"),
+                message_id: row.get("message_id"),
+                sender_id: row.get("sender_id"),
+                kind,
+                text: row.get("text"),
+                new_text: row.get("new_text"),
+                vault_media,
+                message_date: DateTime::parse_from_rfc3339(&msg_date_str)?.with_timezone(&Utc),
+                observed_at: DateTime::parse_from_rfc3339(&obs_str)?.with_timezone(&Utc),
+            });
+        }
+        events.reverse();
+        Ok(events)
+    }
+
+    pub async fn bulk_set_excluded(
+        &self,
+        chat_ids: &[i64],
+        exclude: bool,
+        purge: bool,
+    ) -> Result<u64> {
+        let mut purged_total = 0u64;
+        for &cid in chat_ids {
+            if exclude {
+                self.set_chat_excluded(cid, true).await?;
+            }
+            if purge {
+                purged_total += self.purge_chat_events(cid).await?;
+            }
+        }
+        Ok(purged_total)
+    }
+
+    pub async fn fetch_all_events_for_backup(&self) -> Result<Vec<ArchivedMessageEvent>> {
+        let (events, _) = self.fetch_since(0, 100_000).await?;
+        Ok(events)
+    }
+
+    pub async fn restore_backup(
+        &self,
+        events: &[ArchivedMessageEvent],
+        excluded_chats: &[i64],
+    ) -> Result<usize> {
+        let mut inserted = 0usize;
+        for ev in events {
+            let exists = sqlx::query(
+                "SELECT 1 FROM archived_events WHERE chat_id = ?1 AND message_id = ?2 AND observed_at = ?3 LIMIT 1",
+            )
+            .bind(ev.chat_id)
+            .bind(ev.message_id)
+            .bind(ev.observed_at.to_rfc3339())
+            .fetch_optional(&self.pool)
+            .await?;
+            if exists.is_some() {
+                continue;
+            }
+            let kind_str = match ev.kind {
+                MessageEventKind::Edited => "edited",
+                MessageEventKind::Deleted => "deleted",
+            };
+            let (vc, vm, mk, fnm) = match &ev.vault_media {
+                Some(v) => (
+                    Some(v.vault_chat_id),
+                    Some(v.vault_message_id),
+                    Some(v.media_kind.clone()),
+                    v.file_name.clone(),
+                ),
+                None => (None, None, None, None),
+            };
+            sqlx::query(
+                r#"
+                INSERT INTO archived_events (
+                    chat_id, message_id, sender_id, kind, text, new_text,
+                    vault_chat_id, vault_message_id, media_kind, file_name,
+                    message_date, observed_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                "#,
+            )
+            .bind(ev.chat_id)
+            .bind(ev.message_id)
+            .bind(ev.sender_id)
+            .bind(kind_str)
+            .bind(&ev.text)
+            .bind(&ev.new_text)
+            .bind(vc)
+            .bind(vm)
+            .bind(mk)
+            .bind(fnm)
+            .bind(ev.message_date.to_rfc3339())
+            .bind(ev.observed_at.to_rfc3339())
+            .execute(&self.pool)
+            .await?;
+            inserted += 1;
+        }
+        for &cid in excluded_chats {
+            let _ = self.set_chat_excluded(cid, true).await;
+        }
+        Ok(inserted)
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
