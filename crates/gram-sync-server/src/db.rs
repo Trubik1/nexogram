@@ -56,6 +56,21 @@ impl SyncDb {
 
         sqlx::query(
             r#"
+            CREATE TABLE IF NOT EXISTS message_media (
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                mime_type TEXT NOT NULL,
+                media_blob BLOB NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, message_id)
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
             CREATE TABLE IF NOT EXISTS archived_events (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 chat_id INTEGER NOT NULL,
@@ -740,7 +755,78 @@ impl SyncDb {
             .bind(chat_id)
             .execute(&self.pool)
             .await?;
+        sqlx::query("DELETE FROM message_media WHERE chat_id = ?1")
+            .bind(chat_id)
+            .execute(&self.pool)
+            .await?;
         Ok(res.rows_affected())
+    }
+
+    pub async fn save_message_media(
+        &self,
+        chat_id: i64,
+        message_id: i32,
+        mime_type: &str,
+        data: &[u8],
+    ) -> Result<()> {
+        let now = Utc::now().timestamp();
+        sqlx::query(
+            r#"
+            INSERT INTO message_media (chat_id, message_id, mime_type, media_blob, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(chat_id, message_id) DO UPDATE SET
+                mime_type = excluded.mime_type,
+                media_blob = excluded.media_blob,
+                created_at = excluded.created_at
+            "#,
+        )
+        .bind(chat_id)
+        .bind(message_id)
+        .bind(mime_type)
+        .bind(data)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+
+        // Keep at most 150 non-archived cached media blobs so RAM/disk stays bounded.
+        let _ = sqlx::query(
+            r#"
+            DELETE FROM message_media
+            WHERE rowid IN (
+                SELECT m.rowid
+                FROM message_media m
+                LEFT JOIN archived_events a
+                    ON a.chat_id = m.chat_id AND a.message_id = m.message_id
+                WHERE a.seq IS NULL
+                ORDER BY m.created_at DESC
+                LIMIT -1 OFFSET 150
+            )
+            "#,
+        )
+        .execute(&self.pool)
+        .await;
+
+        Ok(())
+    }
+
+    pub async fn get_message_media(
+        &self,
+        chat_id: i64,
+        message_id: i32,
+    ) -> Result<Option<(String, Vec<u8>)>> {
+        let row = sqlx::query(
+            "SELECT mime_type, media_blob FROM message_media WHERE chat_id = ?1 AND message_id = ?2",
+        )
+        .bind(chat_id)
+        .bind(message_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|r| {
+            let mime: String = r.get("mime_type");
+            let blob: Vec<u8> = r.get("media_blob");
+            (mime, blob)
+        }))
     }
 
     pub async fn list_chat_summaries(&self) -> Result<Vec<ChatSummary>> {

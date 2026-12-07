@@ -209,6 +209,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/chats", get(list_chats_handler))
         .route("/api/v1/chats/:id/avatar", get(chat_avatar_handler))
         .route("/api/v1/chats/:id/events", get(chat_events_handler))
+        .route("/api/v1/media/:chat_id/:message_id", get(media_handler))
         .route(
             "/api/v1/excluded-chats",
             get(list_excluded_chats_handler)
@@ -447,6 +448,32 @@ async fn chat_avatar_handler(
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=3600"),
+    );
+    Ok(resp)
+}
+
+async fn media_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((chat_id, message_id)): Path<(i64, i32)>,
+) -> Result<Response, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let Some((mime, bytes)) = state
+        .db
+        .get_message_media(chat_id, message_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let mut resp = Response::new(Body::from(bytes));
+    let ct = HeaderValue::from_str(&mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=86400"),
     );
     Ok(resp)
 }
@@ -1007,6 +1034,17 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   .tag-edit { color: var(--amber); font-weight: 700; }
   .msg-body { font-size: 14px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
   .msg-old { font-size: 13px; color: var(--muted); text-decoration: line-through; }
+  .msg-media { margin-top: 4px; }
+  .msg-media-img {
+    max-width: 340px; max-height: 360px; border-radius: 12px; display: block;
+    object-fit: cover; cursor: zoom-in; border: 1px solid rgba(255,255,255,0.10);
+  }
+  .lightbox {
+    position: fixed; inset: 0; z-index: 9999; background: rgba(5,7,11,0.88);
+    backdrop-filter: blur(8px); display: flex; align-items: center; justify-content: center;
+    padding: 24px; cursor: zoom-out;
+  }
+  .lightbox img { max-width: 92vw; max-height: 92vh; border-radius: 14px; box-shadow: 0 24px 64px rgba(0,0,0,0.6); }
   .panel-full {
     flex: 1; overflow-y: auto; padding: 20px; border-radius: 20px;
     background: var(--glass); backdrop-filter: blur(20px); border: 1px solid var(--border);
@@ -1120,6 +1158,7 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   </div>
 </div>
 
+<div id="lightbox" class="lightbox hidden" onclick="closeLightbox()"><img id="lightboxImg" src="" alt=""></div>
 <script>
 let chats = [];
 let events = [];
@@ -1387,12 +1426,31 @@ function renderFeed() {
   feed.innerHTML = chatEvents.slice().reverse().map(e => {
     const isDel = e.kind === 'deleted';
     const tag = isDel ? '<span class="tag-del">УДАЛЕНО</span>' : '<span class="tag-edit">ИЗМЕНЕНО</span>';
-    const media = e.vault_media ? ` · 📎 ${esc(e.vault_media.media_kind)}` : '';
+    const mediaKind = e.vault_media ? e.vault_media.media_kind : '';
+    const media = e.vault_media ? ` · 📎 ${esc(mediaKind)}` : '';
+    const isVisualMedia = mediaKind === 'photo' || mediaKind === 'sticker' || mediaKind === 'image';
+    const mediaHtml = isVisualMedia
+      ? `<div class="msg-media"><img class="msg-media-img" src="/api/v1/media/${e.chat_id}/${e.message_id}" loading="lazy" alt="" onerror="this.parentElement.style.display='none'" onclick="openLightbox(this.src)" /></div>`
+      : '';
+    const hasText = Boolean((e.text && e.text.length) || (e.new_text && e.new_text.length));
     const body = e.new_text
       ? `<div class="msg-old">${esc(e.text)}</div><div class="msg-body">${esc(e.new_text)}</div>`
-      : `<div class="msg-body">${esc(e.text || '[медиа без текста]')}</div>`;
-    return `<div class="msg-card"><div class="msg-head"><span>${tag}${media}</span><span>${esc(fmtDateTime(e.observed_at))}</span></div>${body}</div>`;
+      : (hasText ? `<div class="msg-body">${esc(e.text)}</div>` : (isVisualMedia ? '' : `<div class="msg-body">[медиа без текста]</div>`));
+    return `<div class="msg-card"><div class="msg-head"><span>${tag}${media}</span><span>${esc(fmtDateTime(e.observed_at))}</span></div>${mediaHtml}${body}</div>`;
   }).join('');
+}
+
+function openLightbox(src) {
+  const lb = document.getElementById('lightbox');
+  const img = document.getElementById('lightboxImg');
+  if (!lb || !img) return;
+  img.src = src;
+  lb.classList.remove('hidden');
+}
+
+function closeLightbox() {
+  const lb = document.getElementById('lightbox');
+  if (lb) lb.classList.add('hidden');
 }
 
 async function toggleExcludeSelected() {
