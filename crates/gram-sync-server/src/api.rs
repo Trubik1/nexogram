@@ -219,6 +219,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/excluded-chats/bulk", post(bulk_excluded_chats_handler))
         .route("/api/v1/backup", get(backup_handler))
         .route("/api/v1/backup/restore", post(restore_backup_handler))
+        .route("/api/v1/ai/proxy", post(ai_proxy_handler))
         .route(
             "/api/v1/schedule-online",
             get(list_scheduled_online_handler)
@@ -618,6 +619,169 @@ async fn restore_backup_handler(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(serde_json::json!({ "ok": true, "restored": restored })))
+}
+
+#[derive(Debug, Deserialize)]
+struct AiProxyMessage {
+    role: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AiProxyRequest {
+    provider: String,
+    api_key: String,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    system_prompt: String,
+    #[serde(default)]
+    messages: Vec<AiProxyMessage>,
+}
+
+async fn ai_proxy_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AiProxyRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let key = req.api_key.trim();
+    if key.is_empty() {
+        return Ok(Json(serde_json::json!({ "ok": false, "error": "API-ключ не задан" })));
+    }
+
+    let prov = req.provider.trim().to_ascii_lowercase();
+    let custom_model = req.model.trim();
+    let custom_url = req.base_url.trim().trim_end_matches('/');
+
+    let (url, model, is_gemini) = match prov.as_str() {
+        "gemini" => {
+            let m = if custom_model.is_empty() { "gemini-2.5-flash" } else { custom_model };
+            (
+                format!("https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={key}"),
+                m.to_string(),
+                true,
+            )
+        }
+        "openai" => {
+            let m = if custom_model.is_empty() { "gpt-4o-mini" } else { custom_model };
+            let b = if custom_url.is_empty() { "https://api.openai.com/v1" } else { custom_url };
+            (format!("{b}/chat/completions"), m.to_string(), false)
+        }
+        "openrouter" => {
+            let m = if custom_model.is_empty() { "google/gemini-2.5-flash" } else { custom_model };
+            let b = if custom_url.is_empty() { "https://openrouter.ai/api/v1" } else { custom_url };
+            (format!("{b}/chat/completions"), m.to_string(), false)
+        }
+        "groq" => {
+            let m = if custom_model.is_empty() { "llama-3.3-70b-versatile" } else { custom_model };
+            let b = if custom_url.is_empty() { "https://api.groq.com/openai/v1" } else { custom_url };
+            (format!("{b}/chat/completions"), m.to_string(), false)
+        }
+        "deepseek" => {
+            let m = if custom_model.is_empty() { "deepseek-chat" } else { custom_model };
+            let b = if custom_url.is_empty() { "https://api.deepseek.com" } else { custom_url };
+            (format!("{b}/chat/completions"), m.to_string(), false)
+        }
+        "custom" => {
+            if custom_url.is_empty() {
+                return Ok(Json(serde_json::json!({ "ok": false, "error": "Для Custom-провайдера нужно указать Base URL" })));
+            }
+            let m = if custom_model.is_empty() { "gpt-4o-mini" } else { custom_model };
+            let u = if custom_url.ends_with("/chat/completions") {
+                custom_url.to_string()
+            } else {
+                format!("{custom_url}/chat/completions")
+            };
+            (u, m.to_string(), false)
+        }
+        _ => {
+            return Ok(Json(serde_json::json!({ "ok": false, "error": format!("Неизвестный провайдер: {}", req.provider) })));
+        }
+    };
+
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return Ok(Json(serde_json::json!({ "ok": false, "error": e.to_string() }))),
+    };
+
+    let mut builder = client.post(&url).header("Content-Type", "application/json");
+    let body = if is_gemini {
+        let contents: Vec<serde_json::Value> = req
+            .messages
+            .iter()
+            .map(|m| {
+                let role = if m.role == "assistant" || m.role == "model" { "model" } else { "user" };
+                serde_json::json!({ "role": role, "parts": [{ "text": m.content }] })
+            })
+            .collect();
+        let mut b = serde_json::json!({
+            "contents": contents,
+            "generationConfig": { "temperature": 0.4 }
+        });
+        if !req.system_prompt.trim().is_empty() {
+            b["systemInstruction"] = serde_json::json!({ "parts": [{ "text": req.system_prompt }] });
+        }
+        b
+    } else {
+        builder = builder.header("Authorization", format!("Bearer {key}"));
+        let mut messages = Vec::new();
+        if !req.system_prompt.trim().is_empty() {
+            messages.push(serde_json::json!({ "role": "system", "content": req.system_prompt }));
+        }
+        for m in &req.messages {
+            let role = if m.role == "assistant" { "assistant" } else { "user" };
+            messages.push(serde_json::json!({ "role": role, "content": m.content }));
+        }
+        serde_json::json!({ "model": model, "messages": messages, "temperature": 0.4 })
+    };
+
+    let resp = match builder.json(&body).send().await {
+        Ok(r) => r,
+        Err(e) => return Ok(Json(serde_json::json!({ "ok": false, "error": e.to_string() }))),
+    };
+    let status = resp.status();
+    let val: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
+        Err(e) => return Ok(Json(serde_json::json!({ "ok": false, "error": format!("HTTP {status}: {e}") }))),
+    };
+
+    if let Some(err_msg) = val.get("error").and_then(|e| e.get("message")).and_then(|m| m.as_str()) {
+        return Ok(Json(serde_json::json!({ "ok": false, "error": err_msg })));
+    }
+
+    let reply = if is_gemini {
+        val.get("candidates")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("content"))
+            .and_then(|c| c.get("parts"))
+            .and_then(|p| p.as_array())
+            .map(|parts| {
+                parts.iter().filter_map(|p| p.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join("")
+            })
+            .unwrap_or_default()
+    } else {
+        val.get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(|t| t.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    if reply.trim().is_empty() {
+        return Ok(Json(serde_json::json!({ "ok": false, "error": format!("Пустой ответ от ИИ (HTTP {status})") })));
+    }
+
+    Ok(Json(serde_json::json!({ "ok": true, "reply": reply })))
 }
 
 async fn sync_handler(
