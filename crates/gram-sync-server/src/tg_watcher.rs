@@ -304,6 +304,7 @@ pub async fn run_watcher(
             if let Ok(mut guard) = tg_account.lock() {
                 *guard = acc.clone();
             }
+            let _ = db.set_kv("owner_user_id", &me.id().to_string()).await;
             info!(account = %acc, "Authenticated Telegram account");
         }
 

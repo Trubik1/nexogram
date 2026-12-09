@@ -195,6 +195,8 @@ pub struct BackupPayload {
     pub events: Vec<ArchivedMessageEvent>,
     #[serde(default)]
     pub excluded_chats: Vec<i64>,
+    #[serde(default)]
+    pub media: Vec<crate::db::BackupMediaItem>,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -382,9 +384,18 @@ async fn me_handler(
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
+    let user_id = state
+        .db
+        .get_kv("owner_user_id")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
     Ok(Json(serde_json::json!({
         "tg_connected": state.tg_connected.load(Ordering::Relaxed),
         "account": account,
+        "user_id": user_id,
     })))
 }
 
@@ -588,9 +599,15 @@ async fn backup_handler(
         .list_excluded_chats()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let media = state
+        .db
+        .fetch_all_media_for_backup()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let payload = BackupPayload {
         events,
         excluded_chats,
+        media,
     };
     let json = serde_json::to_vec(&payload).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut resp = Response::new(Body::from(json));
@@ -618,7 +635,12 @@ async fn restore_backup_handler(
         .restore_backup(&payload.events, &payload.excluded_chats)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(serde_json::json!({ "ok": true, "restored": restored })))
+    let restored_media = state
+        .db
+        .restore_backup_media(&payload.media)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": true, "restored": restored, "restored_media": restored_media })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1193,7 +1215,17 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
     padding: 12px 14px; border-radius: 16px; background: rgba(255,255,255,0.05);
     border: 1px solid rgba(255,255,255,0.08); display: flex; flex-direction: column; gap: 6px;
   }
-  .msg-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--muted); }
+  .msg-card.from-me {
+    border-left: 3px solid var(--accent); background: rgba(10, 149, 255, 0.08);
+  }
+  .msg-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+  .msg-head-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .sender-pill {
+    padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700;
+    background: rgba(255,255,255,0.09); color: #e2e8f0;
+  }
+  .sender-pill.me { background: rgba(10, 149, 255, 0.24); color: #60b8ff; }
+  .msg-times { font-size: 11px; color: var(--muted); }
   .tag-del { color: var(--red); font-weight: 700; }
   .tag-edit { color: var(--amber); font-weight: 700; }
   .msg-body { font-size: 14px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
@@ -1422,6 +1454,7 @@ function showApp(health) {
 }
 
 let tgAccountName = '';
+let myUserId = 0;
 
 function applyHealth(h) {
   document.getElementById('tgDot').className = 'dot ' + (h.tg_connected ? 'on' : '');
@@ -1449,6 +1482,7 @@ async function loadAllData() {
   ]);
   if (mr.ok) {
     const md = await mr.json();
+    if (md.user_id) myUserId = md.user_id;
     if (md.account) {
       tgAccountName = md.account;
       document.getElementById('tgLabel').textContent = md.tg_connected ? md.account : 'TG: Offline';
@@ -1589,6 +1623,19 @@ function renderFeed() {
   }
   feed.innerHTML = chatEvents.slice().reverse().map(e => {
     const isDel = e.kind === 'deleted';
+    const isMe = Boolean(myUserId && e.sender_id && e.sender_id === myUserId);
+    let senderName = '';
+    if (isMe) {
+      senderName = 'Вы';
+    } else if (e.sender_id && e.sender_id === chat.chat_id) {
+      senderName = chat.title || `ID ${e.sender_id}`;
+    } else if (e.sender_id) {
+      const found = chats.find(c => c.chat_id === e.sender_id);
+      senderName = found && found.title ? found.title : `Собеседник (${e.sender_id})`;
+    } else {
+      senderName = chat.title || 'Собеседник';
+    }
+    const senderBadge = `<span class="sender-pill ${isMe ? 'me' : ''}">${esc(senderName)}</span>`;
     const tag = isDel ? '<span class="tag-del">УДАЛЕНО</span>' : '<span class="tag-edit">ИЗМЕНЕНО</span>';
     const mediaKind = e.vault_media ? e.vault_media.media_kind : '';
     const media = e.vault_media ? ` · 📎 ${esc(mediaKind)}` : '';
@@ -1603,7 +1650,10 @@ function renderFeed() {
     const body = e.new_text
       ? `<div class="msg-old">${esc(e.text)}</div><div class="msg-body">${esc(e.new_text)}</div>`
       : (hasText ? `<div class="msg-body">${esc(e.text)}</div>` : fallbackHtml);
-    return `<div class="msg-card"><div class="msg-head"><span>${tag}${media}</span><span>${esc(fmtDateTime(e.observed_at))}</span></div>${mediaHtml}${body}</div>`;
+    const sentStr = fmtDateTime(e.message_date);
+    const obsStr = fmtDateTime(e.observed_at);
+    const timeStr = `Отправлено: ${sentStr} · ${isDel ? 'Удалено' : 'Изменено'}: ${obsStr}`;
+    return `<div class="msg-card ${isMe ? 'from-me' : ''}"><div class="msg-head"><span class="msg-head-left">${senderBadge}${tag}${media}</span><span class="msg-times">${esc(timeStr)}</span></div>${mediaHtml}${body}</div>`;
   }).join('');
 }
 

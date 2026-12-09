@@ -56,6 +56,17 @@ impl SyncDb {
 
         sqlx::query(
             r#"
+            CREATE TABLE IF NOT EXISTS kv_store (
+                k TEXT PRIMARY KEY,
+                v TEXT NOT NULL
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
             CREATE TABLE IF NOT EXISTS message_media (
                 chat_id INTEGER NOT NULL,
                 message_id INTEGER NOT NULL,
@@ -1083,6 +1094,77 @@ impl SyncDb {
         }
         Ok(inserted)
     }
+
+    pub async fn set_kv(&self, key: &str, val: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO kv_store (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        )
+        .bind(key)
+        .bind(val)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_kv(&self, key: &str) -> Result<Option<String>> {
+        let row = sqlx::query("SELECT v FROM kv_store WHERE k = ?1")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| r.get::<String, _>("v")))
+    }
+
+    pub async fn fetch_all_media_for_backup(&self) -> Result<Vec<BackupMediaItem>> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let rows = sqlx::query(
+            r#"
+            SELECT DISTINCT m.chat_id, m.message_id, m.mime_type, m.media_blob
+            FROM message_media m
+            INNER JOIN archived_events a
+                ON a.chat_id = m.chat_id AND a.message_id = m.message_id
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let blob: Vec<u8> = r.get("media_blob");
+                BackupMediaItem {
+                    chat_id: r.get("chat_id"),
+                    message_id: r.get("message_id"),
+                    mime_type: r.get("mime_type"),
+                    data_base64: STANDARD.encode(&blob),
+                }
+            })
+            .collect())
+    }
+
+    pub async fn restore_backup_media(&self, media: &[BackupMediaItem]) -> Result<usize> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let mut count = 0usize;
+        for item in media {
+            if let Ok(bytes) = STANDARD.decode(&item.data_base64) {
+                if self
+                    .save_message_media(item.chat_id, item.message_id, &item.mime_type, &bytes)
+                    .await
+                    .is_ok()
+                {
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BackupMediaItem {
+    pub chat_id: i64,
+    pub message_id: i32,
+    pub mime_type: String,
+    pub data_base64: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
