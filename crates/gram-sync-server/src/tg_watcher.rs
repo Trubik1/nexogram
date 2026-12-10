@@ -345,8 +345,19 @@ pub async fn run_watcher(
         let sched_db = db.clone();
         let sched_handle = tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            let mut always_tick = 0u64;
             loop {
                 tick.tick().await;
+                always_tick += 1;
+                if always_tick % 35 == 1 {
+                    if let Ok(Some(val)) = sched_db.get_kv("always_online").await {
+                        if val == "true" {
+                            if let Err(err) = sched_client.invoke(&grammers_tl_types::functions::account::UpdateStatus { offline: false }).await {
+                                warn!(?err, "always_online UpdateStatus(offline=false) failed");
+                            }
+                        }
+                    }
+                }
                 let now_unix = chrono::Utc::now().timestamp();
                 if let Ok(due) = sched_db.claim_due_online_tasks(now_unix).await {
                     for task in due {

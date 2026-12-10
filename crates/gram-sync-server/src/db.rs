@@ -56,6 +56,23 @@ impl SyncDb {
 
         sqlx::query(
             r#"
+            CREATE TABLE IF NOT EXISTS fake_notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sender_name TEXT NOT NULL,
+                text TEXT NOT NULL,
+                avatar_base64 TEXT NOT NULL DEFAULT '',
+                trigger_at_unix INTEGER NOT NULL,
+                fired_desktop INTEGER NOT NULL DEFAULT 0,
+                fired_web INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
             CREATE TABLE IF NOT EXISTS kv_store (
                 k TEXT PRIMARY KEY,
                 v TEXT NOT NULL
@@ -1157,6 +1174,87 @@ impl SyncDb {
         }
         Ok(count)
     }
+
+    pub async fn add_fake_notification(
+        &self,
+        sender_name: &str,
+        text: &str,
+        avatar_base64: &str,
+        trigger_at_unix: i64,
+    ) -> Result<i64> {
+        let now = Utc::now().timestamp();
+        let res = sqlx::query(
+            r#"
+            INSERT INTO fake_notifications (sender_name, text, avatar_base64, trigger_at_unix, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            "#,
+        )
+        .bind(sender_name)
+        .bind(text)
+        .bind(avatar_base64)
+        .bind(trigger_at_unix)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.last_insert_rowid())
+    }
+
+    pub async fn list_fake_notifications(&self) -> Result<Vec<FakeNotification>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, sender_name, text, avatar_base64, trigger_at_unix, fired_desktop, fired_web, created_at
+            FROM fake_notifications
+            ORDER BY trigger_at_unix DESC, id DESC
+            LIMIT 100
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| FakeNotification {
+                id: r.get("id"),
+                sender_name: r.get("sender_name"),
+                text: r.get("text"),
+                avatar_base64: r.get("avatar_base64"),
+                trigger_at_unix: r.get("trigger_at_unix"),
+                fired_desktop: r.get::<i64, _>("fired_desktop") != 0,
+                fired_web: r.get::<i64, _>("fired_web") != 0,
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    pub async fn ack_fake_notification(&self, id: i64, target: &str) -> Result<()> {
+        let sql = match target {
+            "desktop" => "UPDATE fake_notifications SET fired_desktop = 1 WHERE id = ?1",
+            "web" => "UPDATE fake_notifications SET fired_web = 1 WHERE id = ?1",
+            _ => "UPDATE fake_notifications SET fired_desktop = 1, fired_web = 1 WHERE id = ?1",
+        };
+        sqlx::query(sql).bind(id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub async fn delete_fake_notification(&self, id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM fake_notifications WHERE id = ?1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FakeNotification {
+    pub id: i64,
+    pub sender_name: String,
+    pub text: String,
+    pub avatar_base64: String,
+    pub trigger_at_unix: i64,
+    pub fired_desktop: bool,
+    pub fired_web: bool,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
