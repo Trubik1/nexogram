@@ -237,7 +237,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/excluded-chats/bulk", post(bulk_excluded_chats_handler))
         .route("/api/v1/backup", get(backup_handler))
-        .route("/api/v1/backup/restore", post(restore_backup_handler))
+        .route("/api/v1/backup/restore", post(restore_backup_handler).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)))
         .route("/api/v1/ai/proxy", post(ai_proxy_handler))
         .route(
             "/api/v1/always-online",
@@ -289,7 +289,10 @@ async fn security_middleware(
 ) -> Response {
     let path = req.uri().path().to_string();
     let ip = extract_client_ip(req.headers());
-    if (path.starts_with("/api/") || path.starts_with("/ws/")) && state.rate_limiter.is_blocked(&ip) {
+    if (path.starts_with("/api/") || path.starts_with("/ws/"))
+        && !is_authorized(req.headers(), &state)
+        && state.rate_limiter.is_blocked(&ip)
+    {
         let mut resp = (StatusCode::TOO_MANY_REQUESTS, "Too many failed attempts").into_response();
         attach_security_headers(&mut resp);
         return resp;
