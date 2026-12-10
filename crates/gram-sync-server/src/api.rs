@@ -122,11 +122,24 @@ impl AppState {
         self
     }
 
+    fn session_token(&self) -> String {
+        let mut h: [u64; 4] = [
+            0xcbf2_9ce4_8422_2325,
+            0x9e37_79b9_7f4a_7c15,
+            0xbf58_476d_1ce4_e5b9,
+            0x94d0_49bb_1331_11eb,
+        ];
+        for (idx, &b) in self.auth_token.as_bytes().iter().enumerate() {
+            for lane in 0..4 {
+                h[lane] ^= (b as u64).wrapping_add((idx as u64).wrapping_mul(0x517c_c1b7_2722_0a95 ^ (lane as u64)));
+                h[lane] = h[lane].wrapping_mul(0x100_0000_01b3).rotate_left(((lane * 7) + 13) as u32);
+            }
+        }
+        format!("{:016x}{:016x}{:016x}{:016x}", h[0], h[1], h[2], h[3])
+    }
+
     fn create_session(&self) -> String {
-        let n = self.seq_counter.fetch_add(1, Ordering::Relaxed);
-        let h1 = RandomState::new().hash_one(n);
-        let h2 = RandomState::new().hash_one(n ^ 0x9e37_79b9_7f4a_7c15);
-        let sid = format!("{h1:016x}{h2:016x}");
+        let sid = self.session_token();
         if let Ok(mut s) = self.sessions.lock() {
             s.insert(sid.clone());
         }
@@ -134,6 +147,10 @@ impl AppState {
     }
 
     fn has_session(&self, sid: &str) -> bool {
+        let expected = self.session_token();
+        if bool::from(expected.as_bytes().ct_eq(sid.as_bytes())) {
+            return true;
+        }
         let Ok(s) = self.sessions.lock() else {
             return false;
         };
@@ -222,6 +239,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/backup", get(backup_handler))
         .route("/api/v1/backup/restore", post(restore_backup_handler))
         .route("/api/v1/ai/proxy", post(ai_proxy_handler))
+        .route(
+            "/api/v1/always-online",
+            get(get_always_online_handler).post(set_always_online_handler),
+        )
+        .route(
+            "/api/v1/fake-notifications",
+            get(list_fake_notifications_handler).post(create_fake_notification_handler),
+        )
+        .route("/api/v1/fake-notifications/:id/ack", post(ack_fake_notification_handler))
+        .route("/api/v1/fake-notifications/:id", axum::routing::delete(delete_fake_notification_handler))
         .route(
             "/api/v1/schedule-online",
             get(list_scheduled_online_handler)
@@ -348,7 +375,7 @@ async fn login_handler(
         .unwrap_or(false);
     let secure_attr = if is_https { "; Secure" } else { "" };
     let cookie = format!(
-        "nexogram_session={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800{secure_attr}"
+        "nexogram_session={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000{secure_attr}"
     );
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
     if let Ok(val) = HeaderValue::from_str(&cookie) {
@@ -804,6 +831,132 @@ async fn ai_proxy_handler(
     }
 
     Ok(Json(serde_json::json!({ "ok": true, "reply": reply })))
+}
+
+#[derive(Debug, Deserialize)]
+struct AlwaysOnlineRequest {
+    enabled: bool,
+}
+
+async fn get_always_online_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let enabled = state
+        .db
+        .get_kv("always_online")
+        .await
+        .ok()
+        .flatten()
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    Ok(Json(serde_json::json!({ "enabled": enabled })))
+}
+
+async fn set_always_online_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<AlwaysOnlineRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    state
+        .db
+        .set_kv("always_online", if body.enabled { "true" } else { "false" })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": true, "enabled": body.enabled })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateFakeNotificationRequest {
+    sender_name: String,
+    text: String,
+    #[serde(default)]
+    avatar_base64: String,
+    trigger_at_unix: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct AckFakeNotificationRequest {
+    #[serde(default)]
+    target: String,
+}
+
+async fn list_fake_notifications_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let items = state
+        .db
+        .list_fake_notifications()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "items": items })))
+}
+
+async fn create_fake_notification_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CreateFakeNotificationRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if body.sender_name.trim().is_empty() || body.text.trim().is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let id = state
+        .db
+        .add_fake_notification(
+            body.sender_name.trim(),
+            body.text.trim(),
+            body.avatar_base64.trim(),
+            body.trigger_at_unix,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": true, "id": id })))
+}
+
+async fn ack_fake_notification_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<AckFakeNotificationRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    state
+        .db
+        .ack_fake_notification(id, &body.target)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn delete_fake_notification_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    state
+        .db
+        .delete_fake_notification(id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 async fn sync_handler(
@@ -1286,6 +1439,7 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       <button class="tab active" onclick="switchTab('deleted', this)">Удалёнки</button>
       <button class="tab" onclick="switchTab('tracker', this)">Трекер онлайна</button>
       <button class="tab" onclick="switchTab('schedule', this)">Расписание</button>
+      <button class="tab" onclick="switchTab('notify', this)">Уведомления</button>
     </div>
     <div class="status-row">
       <span class="pill"><span id="tgDot" class="dot"></span><span id="tgLabel">TG: ...</span></span>
@@ -1349,8 +1503,33 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   </div>
 
   <div id="tabSchedule" class="panel-full hidden">
-    <h2 style="margin:0;font-size:18px">Запланированные выходы в онлайн</h2>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px">
+      <h2 style="margin:0;font-size:18px">Запланированные выходы в онлайн</h2>
+      <div class="switch-wrap" onclick="toggleAlwaysOnline()">
+        <div id="alwaysOnSwitch" class="switch"></div>
+        <span id="alwaysOnLabel">Онлайн 24/7: Выкл</span>
+      </div>
+    </div>
     <div id="scheduleBody" class="grid-cards"></div>
+  </div>
+
+  <div id="tabNotify" class="panel-full hidden">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px">
+      <h2 style="margin:0;font-size:18px">Искусственные уведомления (ПК + Телефон)</h2>
+      <button class="btn-ghost" onclick="requestWebNotifyPerm()">🔔 Разрешить уведомления в браузере</button>
+    </div>
+    <div class="mini-card" style="display:flex;flex-direction:column;gap:10px;max-width:560px">
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <input id="fnName" class="input" style="flex:1;min-width:180px" placeholder="Имя отправителя (например, Мама)">
+        <input id="fnTime" class="input" type="datetime-local" style="width:210px">
+      </div>
+      <input id="fnText" class="input" placeholder="Текст сообщения...">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <input id="fnAvatarFile" type="file" accept="image/*" style="font-size:12px;color:var(--muted)" onchange="readFakeAvatar(event)">
+        <button class="btn" onclick="createFakeNotification()">Запланировать уведомление</button>
+      </div>
+    </div>
+    <div id="notifyBody" class="grid-cards"></div>
   </div>
 </div>
 
@@ -1738,8 +1917,10 @@ function switchTab(name, btn) {
   document.getElementById('tabDeleted').classList.toggle('hidden', name !== 'deleted');
   document.getElementById('tabTracker').classList.toggle('hidden', name !== 'tracker');
   document.getElementById('tabSchedule').classList.toggle('hidden', name !== 'schedule');
+  document.getElementById('tabNotify').classList.toggle('hidden', name !== 'notify');
   if (name === 'tracker') loadTracker();
   if (name === 'schedule') loadSchedule();
+  if (name === 'notify') loadFakeNotifications();
 }
 
 async function loadTracker() {
@@ -1764,16 +1945,119 @@ async function addTracked() {
   loadTracker();
 }
 
+let alwaysOnlineState = false;
 async function loadSchedule() {
-  const r = await fetch('/api/v1/schedule-online', { credentials: 'same-origin' });
-  if (!r.ok) return;
-  const tasks = await r.json();
+  const [sr, ar] = await Promise.all([
+    fetch('/api/v1/schedule-online', { credentials: 'same-origin' }),
+    fetch('/api/v1/always-online', { credentials: 'same-origin' })
+  ]);
+  if (ar.ok) {
+    const ad = await ar.json();
+    alwaysOnlineState = Boolean(ad.enabled);
+    document.getElementById('alwaysOnSwitch').classList.toggle('on', alwaysOnlineState);
+    document.getElementById('alwaysOnLabel').textContent = alwaysOnlineState ? 'Онлайн 24/7: Вкл' : 'Онлайн 24/7: Выкл';
+  }
+  if (!sr.ok) return;
+  const tasks = await sr.json();
   const body = document.getElementById('scheduleBody');
   body.innerHTML = (tasks || []).map(t => `<div class="mini-card"><b>${esc(t.label || 'Онлайн')}</b> · ${t.duration_sec} сек<div style="font-size:12px;color:var(--muted)">${new Date(t.execute_at_unix * 1000).toLocaleString()} · ${esc(t.status)}</div></div>`).join('') || '<div style="color:var(--muted)">Нет запланированных задач</div>';
 }
 
+async function toggleAlwaysOnline() {
+  const next = !alwaysOnlineState;
+  const r = await fetch('/api/v1/always-online', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled: next })
+  });
+  if (r.ok) loadSchedule();
+}
+
+let fakeAvatarDataUrl = '';
+function readFakeAvatar(ev) {
+  const f = ev.target.files && ev.target.files[0];
+  if (!f) { fakeAvatarDataUrl = ''; return; }
+  const img = new Image();
+  const url = URL.createObjectURL(f);
+  img.onload = () => {
+    const c = document.createElement('canvas');
+    c.width = 128; c.height = 128;
+    const ctx = c.getContext('2d');
+    ctx.drawImage(img, 0, 0, 128, 128);
+    fakeAvatarDataUrl = c.toDataURL('image/jpeg', 0.82);
+    URL.revokeObjectURL(url);
+  };
+  img.src = url;
+}
+
+async function requestWebNotifyPerm() {
+  if (!('Notification' in window)) { alert('Браузер не поддерживает уведомления'); return; }
+  const res = await Notification.requestPermission();
+  alert('Статус уведомлений: ' + res);
+}
+
+async function createFakeNotification() {
+  const sender_name = document.getElementById('fnName').value.trim();
+  const text = document.getElementById('fnText').value.trim();
+  const dtVal = document.getElementById('fnTime').value;
+  if (!sender_name || !text || !dtVal) { alert('Заполните имя, текст и время'); return; }
+  const trigger_at_unix = Math.floor(new Date(dtVal).getTime() / 1000);
+  await fetch('/api/v1/fake-notifications', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sender_name, text, avatar_base64: fakeAvatarDataUrl, trigger_at_unix })
+  });
+  document.getElementById('fnText').value = '';
+  loadFakeNotifications();
+}
+
+async function deleteFakeNotification(id) {
+  await fetch(`/api/v1/fake-notifications/${id}`, { method: 'DELETE', credentials: 'same-origin' });
+  loadFakeNotifications();
+}
+
+async function loadFakeNotifications() {
+  const r = await fetch('/api/v1/fake-notifications', { credentials: 'same-origin' });
+  if (!r.ok) return;
+  const d = await r.json();
+  const body = document.getElementById('notifyBody');
+  body.innerHTML = (d.items || []).map(n => `
+    <div class="mini-card" style="display:flex;gap:12px;align-items:center">
+      ${n.avatar_base64 ? `<img src="${n.avatar_base64}" style="width:44px;height:44px;border-radius:50%;object-fit:cover">` : `<div class="avatar">${esc((n.sender_name || '?')[0])}</div>`}
+      <div style="flex:1;min-width:0">
+        <b>${esc(n.sender_name)}</b>
+        <div style="font-size:13px;margin:2px 0">${esc(n.text)}</div>
+        <div style="font-size:11px;color:var(--muted)">${new Date(n.trigger_at_unix * 1000).toLocaleString()} · ПК: ${n.fired_desktop ? '✅' : '⏳'} · Web: ${n.fired_web ? '✅' : '⏳'}</div>
+      </div>
+      <button class="btn-ghost" onclick="deleteFakeNotification(${n.id})">✕</button>
+    </div>
+  `).join('') || '<div style="color:var(--muted)">Нет запланированных уведомлений</div>';
+}
+
+async function pollFakeNotifications() {
+  try {
+    const r = await fetch('/api/v1/fake-notifications', { credentials: 'same-origin' });
+    if (!r.ok) return;
+    const d = await r.json();
+    const now = Math.floor(Date.now() / 1000);
+    for (const n of (d.items || [])) {
+      if (!n.fired_web && n.trigger_at_unix <= now) {
+        if ('Notification' in window && Notification.permission === 'granted') {
+          new Notification(n.sender_name, { body: n.text, icon: n.avatar_base64 || undefined });
+        }
+        await fetch(`/api/v1/fake-notifications/${n.id}/ack`, {
+          method: 'POST', credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ target: 'web' })
+        });
+      }
+    }
+  } catch {}
+}
+
 checkAuthAndBoot();
 setInterval(refreshHealth, 15000);
+setInterval(pollFakeNotifications, 5000);
 </script>
 </body>
 </html>"##;
