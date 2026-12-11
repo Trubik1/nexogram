@@ -311,18 +311,16 @@ async fn security_middleware(
     next: Next,
 ) -> Response {
     let path = req.uri().path().to_string();
+    let is_login = path == "/api/v1/auth/login";
     let ip = extract_client_ip(req.headers());
-    if (path.starts_with("/api/") || path.starts_with("/ws/"))
-        && !is_authorized(req.headers(), &state)
-        && state.rate_limiter.is_blocked(&ip)
-    {
+    if is_login && state.rate_limiter.is_blocked(&ip) {
         let mut resp = (StatusCode::TOO_MANY_REQUESTS, "Too many failed attempts").into_response();
         attach_security_headers(&mut resp);
         return resp;
     }
 
     let mut resp = next.run(req).await;
-    if (path.starts_with("/api/") || path.starts_with("/ws/")) && resp.status() == StatusCode::UNAUTHORIZED {
+    if is_login && resp.status() == StatusCode::UNAUTHORIZED {
         if state.rate_limiter.record_failure(&ip) {
             *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
         }
@@ -2732,15 +2730,31 @@ mod tests {
             .unwrap();
         assert_eq!(chats_resp.status(), StatusCode::OK);
 
-        // 5 bad attempts from same IP -> 429 rate limit
-        for i in 0..5 {
-            let bad = app
+        // Background 401s on /api/v1/sync do not lock out login; 5 bad /api/v1/auth/login attempts -> 429
+        for _ in 0..6 {
+            let sync_unauth = app
                 .clone()
                 .oneshot(
                     Request::builder()
                         .uri("/api/v1/sync")
                         .header("X-Forwarded-For", "9.9.9.9")
                         .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(sync_unauth.status(), StatusCode::UNAUTHORIZED);
+        }
+        for i in 0..5 {
+            let bad = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/auth/login")
+                        .header("X-Forwarded-For", "9.9.9.9")
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(r#"{"token":"wrong"}"#))
                         .unwrap(),
                 )
                 .await
