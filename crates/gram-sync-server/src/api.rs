@@ -94,6 +94,9 @@ pub struct AppState {
     pub sessions: Arc<Mutex<HashSet<String>>>,
     pub rate_limiter: RateLimiter,
     pub seq_counter: Arc<AtomicU64>,
+    pub cfg: Option<crate::config::ServerConfig>,
+    pub reload_notify: Arc<tokio::sync::Notify>,
+    pub web_logins: crate::tg_watcher::WebLoginMap,
 }
 
 impl AppState {
@@ -114,11 +117,26 @@ impl AppState {
             sessions: Arc::new(Mutex::new(HashSet::new())),
             rate_limiter: RateLimiter::new(),
             seq_counter: Arc::new(AtomicU64::new(1)),
+            cfg: None,
+            reload_notify: Arc::new(tokio::sync::Notify::new()),
+            web_logins: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
     pub fn with_tg_account(mut self, tg_account: Arc<Mutex<String>>) -> Self {
         self.tg_account = tg_account;
+        self
+    }
+
+    pub fn with_multi_account(
+        mut self,
+        cfg: crate::config::ServerConfig,
+        reload_notify: Arc<tokio::sync::Notify>,
+        web_logins: crate::tg_watcher::WebLoginMap,
+    ) -> Self {
+        self.cfg = Some(cfg);
+        self.reload_notify = reload_notify;
+        self.web_logins = web_logins;
         self
     }
 
@@ -221,6 +239,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(dashboard_handler))
         .route("/health", get(health_handler))
         .route("/api/v1/me", get(me_handler))
+        .route("/api/v1/accounts", get(list_accounts_handler))
+        .route("/api/v1/accounts/login/start", post(start_account_login_handler))
+        .route("/api/v1/accounts/login/verify", post(verify_account_login_handler))
+        .route("/api/v1/accounts/import", post(import_account_handler))
+        .route("/api/v1/accounts/:id", axum::routing::delete(delete_account_handler))
         .route("/api/v1/auth/login", post(login_handler))
         .route("/api/v1/auth/logout", post(logout_handler))
         .route("/api/v1/sync", get(sync_handler))
@@ -422,11 +445,122 @@ async fn me_handler(
         .flatten()
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
+    let accounts = state.db.list_accounts().await.unwrap_or_default();
     Ok(Json(serde_json::json!({
         "tg_connected": state.tg_connected.load(Ordering::Relaxed),
         "account": account,
         "user_id": user_id,
+        "accounts": accounts,
     })))
+}
+
+#[derive(Debug, Deserialize)]
+struct AccountLoginStartRequest {
+    phone: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AccountLoginVerifyRequest {
+    login_id: String,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AccountImportRequest {
+    session_b64: String,
+}
+
+async fn list_accounts_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let items = state.db.list_accounts().await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let active_label = state.tg_account.lock().map(|g| g.clone()).unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "items": items,
+        "active_label": active_label,
+        "tg_connected": state.tg_connected.load(Ordering::Relaxed),
+    })))
+}
+
+async fn start_account_login_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AccountLoginStartRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if !is_authorized(&headers, &state) {
+        return Err((StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))));
+    }
+    let Some(cfg) = &state.cfg else {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "TG_API_ID / TG_API_HASH not configured"}))));
+    };
+    match crate::tg_watcher::start_web_login(cfg, &state.web_logins, req.phone).await {
+        Ok(login_id) => Ok(Json(serde_json::json!({ "ok": true, "login_id": login_id }))),
+        Err(err) => Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": err.to_string() })))),
+    }
+}
+
+async fn verify_account_login_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AccountLoginVerifyRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if !is_authorized(&headers, &state) {
+        return Err((StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))));
+    }
+    match crate::tg_watcher::verify_web_login(
+        &state.db,
+        &state.web_logins,
+        &state.reload_notify,
+        &req.login_id,
+        req.code,
+        req.password,
+    )
+    .await
+    {
+        Ok(val) => Ok(Json(val)),
+        Err(err) => Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": err.to_string() })))),
+    }
+}
+
+async fn import_account_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AccountImportRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if !is_authorized(&headers, &state) {
+        return Err((StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))));
+    }
+    let Some(cfg) = &state.cfg else {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "TG_API_ID / TG_API_HASH not configured"}))));
+    };
+    match crate::tg_watcher::import_session_b64(cfg, &state.db, &state.reload_notify, req.session_b64).await {
+        Ok(val) => Ok(Json(val)),
+        Err(err) => Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": err.to_string() })))),
+    }
+}
+
+async fn delete_account_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    state
+        .db
+        .delete_account(id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state.reload_notify.notify_waiters();
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 async fn health_handler(
@@ -1443,9 +1577,10 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       <button class="tab" onclick="switchTab('tracker', this)">Трекер онлайна</button>
       <button class="tab" onclick="switchTab('schedule', this)">Расписание</button>
       <button class="tab" onclick="switchTab('notify', this)">Уведомления</button>
+      <button class="tab" onclick="switchTab('accounts', this)">Аккаунты</button>
     </div>
     <div class="status-row">
-      <span class="pill"><span id="tgDot" class="dot"></span><span id="tgLabel">TG: ...</span></span>
+      <span class="pill" style="cursor:pointer" title="Нажмите, чтобы управлять аккаунтами" onclick="switchTab('accounts', document.querySelectorAll('.tab')[4])"><span id="tgDot" class="dot"></span><span id="tgLabel">Аккаунт: ...</span></span>
       <span id="cntPill" class="pill">0 событий</span>
       <span id="wsPill" class="pill">WS: ...</span>
       <button class="btn-ghost" onclick="downloadBackup()">Бэкап БД</button>
@@ -1533,6 +1668,37 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       </div>
     </div>
     <div id="notifyBody" class="grid-cards"></div>
+  </div>
+
+  <div id="tabAccounts" class="panel-full hidden">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px">
+      <h2 style="margin:0;font-size:18px">Подключённые аккаунты Telegram (24/7 Cloud)</h2>
+      <button class="btn-ghost" onclick="loadAccounts()">Обновить</button>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;margin-bottom:18px">
+      <div class="mini-card" style="display:flex;flex-direction:column;gap:10px">
+        <div style="font-weight:700">Добавить аккаунт по номеру телефона</div>
+        <div id="accStepPhone" style="display:flex;gap:8px">
+          <input id="accPhone" class="input" placeholder="+79991234567">
+          <button class="btn" onclick="startAccountLogin()">Получить код</button>
+        </div>
+        <div id="accStepCode" class="hidden" style="display:flex;gap:8px">
+          <input id="accCode" class="input" placeholder="Код из Telegram">
+          <button class="btn" onclick="verifyAccountCode()">Войти</button>
+        </div>
+        <div id="accStepPass" class="hidden" style="display:flex;gap:8px">
+          <input id="accPass" class="input" type="password" placeholder="Облачный пароль (2FA)">
+          <button class="btn" onclick="verifyAccountPass()">Подтвердить 2FA</button>
+        </div>
+        <div id="accLoginStatus" style="font-size:12px;color:var(--muted)"></div>
+      </div>
+      <div class="mini-card" style="display:flex;flex-direction:column;gap:10px">
+        <div style="font-weight:700">Быстрый импорт сессии (TG_SESSION_B64)</div>
+        <input id="accSessB64" class="input" placeholder="Вставьте base64-строку сессии...">
+        <button class="btn-ghost" onclick="importAccountSession()">Импортировать сессию</button>
+      </div>
+    </div>
+    <div id="accountsBody" class="grid-cards"></div>
   </div>
 </div>
 
@@ -1640,7 +1806,7 @@ let myUserId = 0;
 
 function applyHealth(h) {
   document.getElementById('tgDot').className = 'dot ' + (h.tg_connected ? 'on' : '');
-  const base = h.tg_connected ? (tgAccountName || 'TG: Online') : 'TG: Offline';
+  const base = h.tg_connected ? ('Аккаунт: ' + (tgAccountName || 'Online')) : 'Аккаунт: Offline';
   document.getElementById('tgLabel').textContent = base;
   document.getElementById('cntPill').textContent = `${h.archived_count} событий`;
 }
@@ -1667,7 +1833,7 @@ async function loadAllData() {
     if (md.user_id) myUserId = md.user_id;
     if (md.account) {
       tgAccountName = md.account;
-      document.getElementById('tgLabel').textContent = md.tg_connected ? md.account : 'TG: Offline';
+      document.getElementById('tgLabel').textContent = md.tg_connected ? ('Аккаунт: ' + md.account) : 'Аккаунт: Offline';
     }
   }
   if (cr.ok) chats = await cr.json();
@@ -1921,9 +2087,11 @@ function switchTab(name, btn) {
   document.getElementById('tabTracker').classList.toggle('hidden', name !== 'tracker');
   document.getElementById('tabSchedule').classList.toggle('hidden', name !== 'schedule');
   document.getElementById('tabNotify').classList.toggle('hidden', name !== 'notify');
+  document.getElementById('tabAccounts').classList.toggle('hidden', name !== 'accounts');
   if (name === 'tracker') loadTracker();
   if (name === 'schedule') loadSchedule();
   if (name === 'notify') loadFakeNotifications();
+  if (name === 'accounts') loadAccounts();
 }
 
 async function loadTracker() {
@@ -2056,6 +2224,117 @@ async function pollFakeNotifications() {
       }
     }
   } catch {}
+}
+
+let pendingLoginId = '';
+
+async function loadAccounts() {
+  const r = await fetch('/api/v1/accounts', { credentials: 'same-origin' });
+  if (!r.ok) return;
+  const d = await r.json();
+  if (d.active_label) {
+    tgAccountName = d.active_label;
+    document.getElementById('tgLabel').textContent = d.tg_connected ? ('Аккаунт: ' + d.active_label) : 'Аккаунт: Offline';
+  }
+  const body = document.getElementById('accountsBody');
+  body.innerHTML = (d.items || []).map(a => {
+    const uname = a.username ? '@' + esc(a.username) : 'без username';
+    const fname = a.full_name && a.full_name.trim() && a.full_name.trim() !== '-' ? esc(a.full_name) : 'Telegram User';
+    return `
+      <div class="mini-card" style="display:flex;justify-content:space-between;align-items:center;gap:10px">
+        <div style="min-width:0">
+          <div style="font-weight:700">${fname} <span style="color:var(--accent)">${uname}</span></div>
+          <div style="font-size:12px;color:var(--muted)">ID: ${a.user_id || '—'} ${a.phone ? '· ' + esc(a.phone) : ''}</div>
+        </div>
+        <button class="btn-danger" onclick="deleteAccount(${a.id})">Удалить</button>
+      </div>
+    `;
+  }).join('') || '<div style="color:var(--muted)">Нет подключённых аккаунтов. Добавьте первый выше.</div>';
+}
+
+async function startAccountLogin() {
+  const phone = document.getElementById('accPhone').value.trim();
+  const st = document.getElementById('accLoginStatus');
+  if (!phone) { st.textContent = 'Введите номер телефона'; return; }
+  st.textContent = 'Отправка кода...';
+  const r = await fetch('/api/v1/accounts/login/start', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ phone })
+  });
+  const d = await r.json();
+  if (!r.ok) { st.textContent = 'Ошибка: ' + (d.error || r.status); return; }
+  pendingLoginId = d.login_id;
+  document.getElementById('accStepCode').classList.remove('hidden');
+  st.textContent = 'Код отправлен в Telegram! Введите его ниже.';
+}
+
+async function verifyAccountCode() {
+  const code = document.getElementById('accCode').value.trim();
+  const st = document.getElementById('accLoginStatus');
+  st.textContent = 'Проверка кода...';
+  const r = await fetch('/api/v1/accounts/login/verify', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ login_id: pendingLoginId, code })
+  });
+  const d = await r.json();
+  if (!r.ok) { st.textContent = 'Ошибка: ' + (d.error || r.status); return; }
+  if (d.status === 'password_required') {
+    document.getElementById('accStepPass').classList.remove('hidden');
+    st.textContent = 'Требуется облачный пароль (2FA)' + (d.hint ? ` (подсказка: ${d.hint})` : '');
+    return;
+  }
+  resetAccLoginForm();
+  st.textContent = 'Аккаунт подключён!';
+  loadAccounts();
+}
+
+async function verifyAccountPass() {
+  const password = document.getElementById('accPass').value;
+  const st = document.getElementById('accLoginStatus');
+  st.textContent = 'Проверка 2FA...';
+  const r = await fetch('/api/v1/accounts/login/verify', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ login_id: pendingLoginId, password })
+  });
+  const d = await r.json();
+  if (!r.ok) { st.textContent = 'Ошибка: ' + (d.error || r.status); return; }
+  resetAccLoginForm();
+  st.textContent = 'Аккаунт подключён!';
+  loadAccounts();
+}
+
+function resetAccLoginForm() {
+  pendingLoginId = '';
+  document.getElementById('accPhone').value = '';
+  document.getElementById('accCode').value = '';
+  document.getElementById('accPass').value = '';
+  document.getElementById('accStepCode').classList.add('hidden');
+  document.getElementById('accStepPass').classList.add('hidden');
+}
+
+async function importAccountSession() {
+  const session_b64 = document.getElementById('accSessB64').value.trim();
+  const st = document.getElementById('accLoginStatus');
+  if (!session_b64) return;
+  st.textContent = 'Импорт сессии...';
+  const r = await fetch('/api/v1/accounts/import', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_b64 })
+  });
+  const d = await r.json();
+  if (!r.ok) { st.textContent = 'Ошибка: ' + (d.error || r.status); return; }
+  document.getElementById('accSessB64').value = '';
+  st.textContent = 'Сессия импортирована и запущена!';
+  loadAccounts();
+}
+
+async function deleteAccount(id) {
+  await fetch(`/api/v1/accounts/${id}`, { method: 'DELETE', credentials: 'same-origin' });
+  loadAccounts();
 }
 
 checkAuthAndBoot();

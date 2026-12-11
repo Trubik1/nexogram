@@ -7,14 +7,192 @@ use grammers_client::{
 };
 use grammers_session::Session;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
+
+pub enum PendingWebAuthStep {
+    Code(grammers_client::types::LoginToken),
+    Password(grammers_client::types::PasswordToken),
+}
+
+pub struct PendingWebLogin {
+    pub client: Client,
+    pub phone: String,
+    pub session_path: String,
+    pub step: PendingWebAuthStep,
+}
+
+pub type WebLoginMap = Arc<tokio::sync::Mutex<HashMap<String, PendingWebLogin>>>;
+
+fn format_account_label(me: &grammers_client::types::User) -> String {
+    let name = me.full_name();
+    let clean_name = if name.trim().is_empty() || name.trim() == "-" {
+        String::new()
+    } else {
+        name.trim().to_string()
+    };
+    match me.username() {
+        Some(u) if !u.is_empty() => {
+            if clean_name.is_empty() {
+                format!("@{} (ID {})", u, me.id())
+            } else {
+                format!("@{} · {}", u, clean_name)
+            }
+        }
+        _ => {
+            if clean_name.is_empty() {
+                format!("ID {}", me.id())
+            } else {
+                format!("{} (ID {})", clean_name, me.id())
+            }
+        }
+    }
+}
+
+pub async fn start_web_login(
+    cfg: &ServerConfig,
+    logins: &WebLoginMap,
+    phone: String,
+) -> Result<String> {
+    let api_id = cfg.tg_api_id.context("TG_API_ID is not configured on server")?;
+    let api_hash = cfg.tg_api_hash.clone().context("TG_API_HASH is not configured on server")?;
+    let login_id = format!("wl_{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
+    let session_path = format!("{}.{}.tmp.session", cfg.tg_session_path, login_id);
+    let session = Session::load_file_or_create(&session_path)?;
+    let client = Client::connect(Config {
+        session,
+        api_id,
+        api_hash,
+        params: InitParams::default(),
+    })
+    .await?;
+    let token = client.request_login_code(&phone).await?;
+    logins.lock().await.insert(
+        login_id.clone(),
+        PendingWebLogin {
+            client,
+            phone,
+            session_path,
+            step: PendingWebAuthStep::Code(token),
+        },
+    );
+    Ok(login_id)
+}
+
+pub async fn verify_web_login(
+    db: &SyncDb,
+    logins: &WebLoginMap,
+    reload_notify: &Arc<Notify>,
+    login_id: &str,
+    code: Option<String>,
+    password: Option<String>,
+) -> Result<serde_json::Value> {
+    let mut entry = logins
+        .lock()
+        .await
+        .remove(login_id)
+        .context("Сессия входа истекла или не найдена. Начните заново.")?;
+
+    let signed_in = match entry.step {
+        PendingWebAuthStep::Code(token) => {
+            let code_str = code.unwrap_or_default();
+            match entry.client.sign_in(&token, code_str.trim()).await {
+                Ok(_) => true,
+                Err(SignInError::PasswordRequired(pw_token)) => {
+                    let hint = pw_token.hint().unwrap_or("").to_string();
+                    entry.step = PendingWebAuthStep::Password(pw_token);
+                    logins.lock().await.insert(login_id.to_string(), entry);
+                    return Ok(serde_json::json!({
+                        "status": "password_required",
+                        "hint": hint,
+                    }));
+                }
+                Err(e) => {
+                    entry.step = PendingWebAuthStep::Code(token);
+                    logins.lock().await.insert(login_id.to_string(), entry);
+                    return Err(e.into());
+                }
+            }
+        }
+        PendingWebAuthStep::Password(pw_token) => {
+            let pw = password.unwrap_or_default();
+            entry.client.check_password(pw_token, pw).await?;
+            true
+        }
+    };
+
+    if !signed_in {
+        anyhow::bail!("Sign in incomplete");
+    }
+
+    entry.client.session().save_to_file(&entry.session_path)?;
+    let bytes = std::fs::read(&entry.session_path)?;
+    let _ = std::fs::remove_file(&entry.session_path);
+    let session_b64 = B64.encode(&bytes);
+    let me = entry.client.get_me().await?;
+    let username = me.username().unwrap_or("").to_string();
+    let full_name = me.full_name();
+    let id = db
+        .upsert_account(me.id(), &entry.phone, &username, &full_name, &session_b64)
+        .await?;
+    reload_notify.notify_waiters();
+
+    Ok(serde_json::json!({
+        "status": "ok",
+        "account_id": id,
+        "user_id": me.id(),
+        "username": username,
+        "full_name": full_name,
+    }))
+}
+
+pub async fn import_session_b64(
+    cfg: &ServerConfig,
+    db: &SyncDb,
+    reload_notify: &Arc<Notify>,
+    session_b64: String,
+) -> Result<serde_json::Value> {
+    let api_id = cfg.tg_api_id.context("TG_API_ID is not configured on server")?;
+    let api_hash = cfg.tg_api_hash.clone().context("TG_API_HASH is not configured on server")?;
+    let bytes = B64.decode(session_b64.trim()).context("Invalid base64 session")?;
+    let tmp_path = format!("{}.imp_{}.session", cfg.tg_session_path, chrono::Utc::now().timestamp_millis());
+    std::fs::write(&tmp_path, &bytes)?;
+    let session = Session::load_file_or_create(&tmp_path)?;
+    let client = Client::connect(Config {
+        session,
+        api_id,
+        api_hash,
+        params: InitParams::default(),
+    })
+    .await?;
+    if !client.is_authorized().await? {
+        let _ = std::fs::remove_file(&tmp_path);
+        anyhow::bail!("Session is not authorized");
+    }
+    let me = client.get_me().await?;
+    let _ = std::fs::remove_file(&tmp_path);
+    let username = me.username().unwrap_or("").to_string();
+    let full_name = me.full_name();
+    let id = db
+        .upsert_account(me.id(), "", &username, &full_name, session_b64.trim())
+        .await?;
+    reload_notify.notify_waiters();
+    Ok(serde_json::json!({
+        "status": "ok",
+        "account_id": id,
+        "user_id": me.id(),
+        "username": username,
+        "full_name": full_name,
+    }))
+}
 
 fn prompt(label: &str) -> Result<String> {
     print!("{label}");
@@ -242,32 +420,97 @@ async fn maybe_archive_media(
     }
 }
 
-/// Runs the 24/7 Telegram MTProto watcher if `TG_API_ID` and `TG_API_HASH` are configured.
-pub async fn run_watcher(
+/// Runs 24/7 Telegram MTProto watchers for all configured accounts.
+pub async fn run_multi_watcher(
     cfg: ServerConfig,
     db: SyncDb,
     tg_connected: Arc<AtomicBool>,
-    tg_account: Arc<std::sync::Mutex<String>>,
+    tg_account: Arc<Mutex<String>>,
     tx: broadcast::Sender<ArchivedMessageEvent>,
     status_tx: broadcast::Sender<crate::db::UserStatusEvent>,
+    reload_notify: Arc<Notify>,
 ) -> Result<()> {
-    let (Some(api_id), Some(api_hash)) = (cfg.tg_api_id, cfg.tg_api_hash.clone()) else {
+    let (Some(_), Some(_)) = (cfg.tg_api_id, cfg.tg_api_hash.clone()) else {
         warn!("TG_API_ID / TG_API_HASH not set — running in API-only mode without live MTProto watcher");
         return Ok(());
     };
 
-    if !Path::new(&cfg.tg_session_path).exists() {
+    // Seed initial account from TG_SESSION_B64 or TG_SESSION_PATH if tg_accounts is empty.
+    if db.list_accounts().await.unwrap_or_default().is_empty() {
         if let Some(b64) = &cfg.tg_session_b64 {
-            let bytes = B64
-                .decode(b64.trim())
-                .context("Failed to decode TG_SESSION_B64")?;
-            std::fs::write(&cfg.tg_session_path, bytes)?;
-            info!(path = %cfg.tg_session_path, "Restored Telegram session from TG_SESSION_B64");
+            let _ = db.upsert_account(0, "", "", "Primary", b64.trim()).await;
+        } else if Path::new(&cfg.tg_session_path).exists() {
+            if let Ok(bytes) = std::fs::read(&cfg.tg_session_path) {
+                let _ = db.upsert_account(0, "", "", "Primary", &B64.encode(bytes)).await;
+            }
         }
     }
 
+    let connected_map: Arc<Mutex<HashMap<i64, String>>> = Arc::new(Mutex::new(HashMap::new()));
+
     loop {
-        let session = Session::load_file_or_create(&cfg.tg_session_path)?;
+        let accounts = db.list_accounts().await.unwrap_or_default();
+        if let Ok(mut m) = connected_map.lock() {
+            m.clear();
+        }
+        tg_connected.store(false, Ordering::Relaxed);
+        if let Ok(mut g) = tg_account.lock() {
+            *g = String::new();
+        }
+
+        let mut handles: Vec<JoinHandle<()>> = Vec::new();
+        for acc in accounts.into_iter().filter(|a| a.is_active) {
+            let cfg_c = cfg.clone();
+            let db_c = db.clone();
+            let conn_c = tg_connected.clone();
+            let acc_c = tg_account.clone();
+            let tx_c = tx.clone();
+            let stx_c = status_tx.clone();
+            let cmap_c = connected_map.clone();
+            let session_path = format!("{}.acc_{}.session", cfg.tg_session_path, acc.id);
+            if let Ok(bytes) = B64.decode(acc.session_b64.trim()) {
+                let _ = std::fs::write(&session_path, bytes);
+            }
+            handles.push(tokio::spawn(async move {
+                let _ = run_watcher_for_account(
+                    cfg_c,
+                    db_c,
+                    acc.id,
+                    session_path,
+                    conn_c,
+                    acc_c,
+                    cmap_c,
+                    tx_c,
+                    stx_c,
+                )
+                .await;
+            }));
+        }
+
+        reload_notify.notified().await;
+        for h in handles {
+            h.abort();
+        }
+    }
+}
+
+async fn run_watcher_for_account(
+    cfg: ServerConfig,
+    db: SyncDb,
+    account_id: i64,
+    session_path: String,
+    tg_connected: Arc<AtomicBool>,
+    tg_account: Arc<Mutex<String>>,
+    connected_map: Arc<Mutex<HashMap<i64, String>>>,
+    tx: broadcast::Sender<ArchivedMessageEvent>,
+    status_tx: broadcast::Sender<crate::db::UserStatusEvent>,
+) -> Result<()> {
+    let (Some(api_id), Some(api_hash)) = (cfg.tg_api_id, cfg.tg_api_hash.clone()) else {
+        return Ok(());
+    };
+
+    loop {
+        let session = Session::load_file_or_create(&session_path)?;
         let client = match Client::connect(Config {
             session,
             api_id,
@@ -281,31 +524,35 @@ pub async fn run_watcher(
         {
             Ok(c) => c,
             Err(err) => {
-                tg_connected.store(false, Ordering::Relaxed);
-                warn!(?err, "Failed to connect to Telegram MTProto; retrying in 3s");
+                if let Ok(mut m) = connected_map.lock() {
+                    m.remove(&account_id);
+                    tg_connected.store(!m.is_empty(), Ordering::Relaxed);
+                }
+                warn!(?err, account_id, "Failed to connect to Telegram MTProto; retrying in 3s");
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 continue;
             }
         };
 
         if !client.is_authorized().await.unwrap_or(false) {
-            warn!(
-                session_path = %cfg.tg_session_path,
-                "Telegram session is not authorized yet. Run `gram-sync-server --login` locally first."
-            );
+            warn!(account_id, "Telegram account session is not authorized");
             return Ok(());
         }
 
         if let Ok(me) = client.get_me().await {
-            let acc = match me.username() {
-                Some(u) if !u.is_empty() => format!("@{} ({})", u, me.full_name()),
-                _ => format!("{} (ID {})", me.full_name(), me.id()),
-            };
-            if let Ok(mut guard) = tg_account.lock() {
-                *guard = acc.clone();
+            let acc_label = format_account_label(&me);
+            let username = me.username().unwrap_or("");
+            let full_name = me.full_name();
+            let _ = db.update_account_meta(account_id, me.id(), username, &full_name).await;
+            if let Ok(mut m) = connected_map.lock() {
+                m.insert(account_id, acc_label.clone());
+                let combined = m.values().cloned().collect::<Vec<_>>().join(" | ");
+                if let Ok(mut guard) = tg_account.lock() {
+                    *guard = combined;
+                }
             }
             let _ = db.set_kv("owner_user_id", &me.id().to_string()).await;
-            info!(account = %acc, "Authenticated Telegram account");
+            info!(account = %acc_label, account_id, "Authenticated Telegram account");
         }
 
         let vault_chat = resolve_vault_chat(&client, cfg.vault_channel_id).await;
@@ -487,7 +734,7 @@ pub async fn run_watcher(
                     break;
                 }
             }
-            let _ = client.session().save_to_file(&cfg.tg_session_path);
+            let _ = client.session().save_to_file(&session_path);
         }
     }
 }
