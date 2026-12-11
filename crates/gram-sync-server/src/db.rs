@@ -130,6 +130,23 @@ impl SyncDb {
 
         sqlx::query(
             r#"
+            CREATE TABLE IF NOT EXISTS tg_accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL DEFAULT 0,
+                phone TEXT NOT NULL DEFAULT '',
+                username TEXT NOT NULL DEFAULT '',
+                full_name TEXT NOT NULL DEFAULT '',
+                session_b64 TEXT NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
             CREATE TABLE IF NOT EXISTS tracked_users (
                 user_id INTEGER PRIMARY KEY,
                 label TEXT NOT NULL DEFAULT ''
@@ -1243,6 +1260,101 @@ impl SyncDb {
             .await?;
         Ok(())
     }
+
+    pub async fn list_accounts(&self) -> Result<Vec<CloudAccount>> {
+        let rows = sqlx::query(
+            "SELECT id, user_id, phone, username, full_name, session_b64, is_active, created_at FROM tg_accounts ORDER BY id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| CloudAccount {
+                id: r.get("id"),
+                user_id: r.get("user_id"),
+                phone: r.get("phone"),
+                username: r.get("username"),
+                full_name: r.get("full_name"),
+                session_b64: r.get("session_b64"),
+                is_active: r.get::<i64, _>("is_active") != 0,
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    pub async fn upsert_account(
+        &self,
+        user_id: i64,
+        phone: &str,
+        username: &str,
+        full_name: &str,
+        session_b64: &str,
+    ) -> Result<i64> {
+        let now = Utc::now().timestamp();
+        if user_id != 0 {
+            let existing: Option<i64> = sqlx::query_scalar("SELECT id FROM tg_accounts WHERE user_id = ?1 LIMIT 1")
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await?;
+            if let Some(id) = existing {
+                sqlx::query(
+                    "UPDATE tg_accounts SET phone = ?1, username = ?2, full_name = ?3, session_b64 = ?4, is_active = 1 WHERE id = ?5",
+                )
+                .bind(phone)
+                .bind(username)
+                .bind(full_name)
+                .bind(session_b64)
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+                return Ok(id);
+            }
+        }
+        let res = sqlx::query(
+            "INSERT INTO tg_accounts (user_id, phone, username, full_name, session_b64, is_active, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+        )
+        .bind(user_id)
+        .bind(phone)
+        .bind(username)
+        .bind(full_name)
+        .bind(session_b64)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.last_insert_rowid())
+    }
+
+    pub async fn update_account_meta(&self, id: i64, user_id: i64, username: &str, full_name: &str) -> Result<()> {
+        sqlx::query("UPDATE tg_accounts SET user_id = ?1, username = ?2, full_name = ?3 WHERE id = ?4")
+            .bind(user_id)
+            .bind(username)
+            .bind(full_name)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_account(&self, id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM tg_accounts WHERE id = ?1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CloudAccount {
+    pub id: i64,
+    pub user_id: i64,
+    pub phone: String,
+    pub username: String,
+    pub full_name: String,
+    #[serde(skip_serializing)]
+    pub session_b64: String,
+    pub is_active: bool,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
