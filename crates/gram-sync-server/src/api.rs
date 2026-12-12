@@ -237,7 +237,9 @@ pub struct BackupPayload {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(dashboard_handler))
+        .route("/app.js", get(app_js_handler))
         .route("/health", get(health_handler))
+        .route("/api/v1/status", get(status_handler))
         .route("/api/v1/me", get(me_handler))
         .route("/api/v1/accounts", get(list_accounts_handler))
         .route("/api/v1/accounts/login/start", post(start_account_login_handler))
@@ -332,6 +334,10 @@ async fn security_middleware(
 fn attach_security_headers(resp: &mut Response) {
     let headers = resp.headers_mut();
     headers.insert(
+        header::STRICT_TRANSPORT_SECURITY,
+        HeaderValue::from_static("max-age=31536000; includeSubDomains; preload"),
+    );
+    headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
@@ -341,15 +347,34 @@ fn attach_security_headers(resp: &mut Response) {
         HeaderValue::from_static("no-referrer"),
     );
     headers.insert(
+        header::HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=(), interest-cohort=()"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("cross-origin-opener-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; frame-ancestors 'none';",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' wss://nexogram.onrender.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
         ),
     );
 }
 
 async fn dashboard_handler() -> Html<&'static str> {
     Html(DASHBOARD_HTML)
+}
+
+async fn app_js_handler() -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/javascript; charset=utf-8"),
+        )],
+        APP_JS,
+    )
+        .into_response()
 }
 
 fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -561,28 +586,24 @@ async fn delete_account_handler(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-async fn health_handler(
+async fn health_handler() -> impl IntoResponse {
+    Json(serde_json::json!({ "status": "ok" }))
+}
+
+async fn status_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> impl IntoResponse {
-    let auth_ok = is_authorized(&headers, &state);
-    if !auth_ok {
-        return Json(HealthResponse {
-            status: "ok".to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            tg_connected: false,
-            archived_count: 0,
-            auth_ok: false,
-        });
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
     }
     let archived_count = state.db.count_archived().await.unwrap_or(0);
-    Json(HealthResponse {
-        status: "ok".to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        tg_connected: state.tg_connected.load(Ordering::Relaxed),
-        archived_count,
-        auth_ok: true,
-    })
+    Ok(Json(serde_json::json!({
+        "status": "ok",
+        "tg_connected": state.tg_connected.load(Ordering::Relaxed),
+        "archived_count": archived_count,
+        "auth_ok": true,
+    })))
 }
 
 async fn list_chats_handler(
@@ -744,11 +765,27 @@ async fn bulk_excluded_chats_handler(
     })))
 }
 
+fn has_backup_confirmation(headers: &HeaderMap, state: &AppState) -> bool {
+    if let Some(raw) = headers.get("x-nexogram-confirm").and_then(|v| v.to_str().ok()) {
+        if bool::from(raw.trim().as_bytes().ct_eq(state.auth_token.as_bytes())) {
+            return true;
+        }
+    }
+    if let Some(raw) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(tok) = raw.strip_prefix("Bearer ") {
+            if bool::from(tok.as_bytes().ct_eq(state.auth_token.as_bytes())) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 async fn backup_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
-    if !is_authorized(&headers, &state) {
+    if !is_authorized(&headers, &state) || !has_backup_confirmation(&headers, &state) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let events = state
@@ -789,7 +826,7 @@ async fn restore_backup_handler(
     headers: HeaderMap,
     Json(payload): Json<BackupPayload>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    if !is_authorized(&headers, &state) {
+    if !is_authorized(&headers, &state) || !has_backup_confirmation(&headers, &state) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let restored = state
@@ -1317,6 +1354,22 @@ async fn ws_handler(
     if !is_authorized(&headers, &state) {
         return Err(StatusCode::UNAUTHORIZED);
     }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("nexogram.onrender.com");
+        let origin_host = origin
+            .strip_prefix("https://")
+            .or_else(|| origin.strip_prefix("http://"))
+            .unwrap_or(origin)
+            .split('/')
+            .next()
+            .unwrap_or("");
+        if !origin_host.eq_ignore_ascii_case(host) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
     Ok(ws.on_upgrade(move |socket| handle_ws_client(socket, state)))
 }
 
@@ -1544,7 +1597,7 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
 </head>
 <body>
 <div id="loginView" class="login-wrap">
-  <form class="login-card" onsubmit="doLogin(event)">
+  <form id="loginForm" class="login-card">
     <svg class="login-logo" viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg">
       <rect width="256" height="256" rx="58" fill="#14171F"/>
       <path d="M82 178 L108 123 L130 153 L156 95" fill="none" stroke="#0A95FF" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
@@ -1571,35 +1624,35 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       <span>Nexogram Cloud</span>
     </div>
     <div class="tabs">
-      <button class="tab active" onclick="switchTab('deleted', this)">Удалёнки</button>
-      <button class="tab" onclick="switchTab('tracker', this)">Трекер онлайна</button>
-      <button class="tab" onclick="switchTab('schedule', this)">Расписание</button>
-      <button class="tab" onclick="switchTab('notify', this)">Уведомления</button>
-      <button class="tab" onclick="switchTab('accounts', this)">Аккаунты</button>
+      <button class="tab active" data-tab="deleted">Удалёнки</button>
+      <button class="tab" data-tab="tracker">Трекер онлайна</button>
+      <button class="tab" data-tab="schedule">Расписание</button>
+      <button class="tab" data-tab="notify">Уведомления</button>
+      <button class="tab" data-tab="accounts">Аккаунты</button>
     </div>
     <div class="status-row">
-      <span class="pill" style="cursor:pointer" title="Нажмите, чтобы управлять аккаунтами" onclick="switchTab('accounts', document.querySelectorAll('.tab')[4])"><span id="tgDot" class="dot"></span><span id="tgLabel">Аккаунт: ...</span></span>
+      <span id="tgAccountPill" class="pill" style="cursor:pointer" title="Нажмите, чтобы управлять аккаунтами"><span id="tgDot" class="dot"></span><span id="tgLabel">Аккаунт: ...</span></span>
       <span id="cntPill" class="pill">0 событий</span>
       <span id="wsPill" class="pill">WS: ...</span>
-      <button class="btn-ghost" onclick="downloadBackup()">Бэкап БД</button>
-      <button class="btn-ghost" onclick="document.getElementById('restoreFile').click()">Восстановить</button>
-      <input id="restoreFile" type="file" accept=".json" class="hidden" onchange="restoreBackup(event)">
-      <button class="btn-ghost" onclick="doLogout()">Выйти</button>
+      <button id="btnBackup" class="btn-ghost">Бэкап БД</button>
+      <button id="btnRestore" class="btn-ghost">Восстановить</button>
+      <input id="restoreFile" type="file" accept=".json" class="hidden">
+      <button id="btnLogout" class="btn-ghost">Выйти</button>
     </div>
   </div>
 
   <div id="tabDeleted" class="workspace">
     <div class="sidebar">
-      <input id="searchBox" class="input" type="search" placeholder="Поиск по чатам и тексту..." oninput="renderChats(); renderFeed();">
+      <input id="searchBox" class="input" type="search" placeholder="Поиск по чатам и тексту...">
       <div class="filter-row">
-        <button id="fAll" class="chip active" onclick="setFilter('all')">Все чаты</button>
-        <button id="fExcl" class="chip" onclick="setFilter('excluded')">Исключённые</button>
-        <button id="bulkToggleBtn" class="chip" onclick="toggleBulkMode()">Выбрать</button>
+        <button id="fAll" class="chip active">Все чаты</button>
+        <button id="fExcl" class="chip">Исключённые</button>
+        <button id="bulkToggleBtn" class="chip">Выбрать</button>
       </div>
       <div id="bulkBar" class="bulk-bar hidden">
-        <button class="btn-ghost" style="flex:1;padding:6px 8px;font-size:12px" onclick="selectAllFiltered()">Все</button>
-        <button class="btn-danger" style="flex:1;padding:6px 8px;font-size:12px" onclick="bulkExclude(false)">Исключить</button>
-        <button class="btn-danger" style="flex:1;padding:6px 8px;font-size:12px" onclick="bulkExclude(true)">Очистить</button>
+        <button id="btnBulkAll" class="btn-ghost" style="flex:1;padding:6px 8px;font-size:12px">Все</button>
+        <button id="btnBulkExcl" class="btn-danger" style="flex:1;padding:6px 8px;font-size:12px">Исключить</button>
+        <button id="btnBulkPurge" class="btn-danger" style="flex:1;padding:6px 8px;font-size:12px">Очистить</button>
       </div>
       <div id="chatList" class="chat-list"></div>
     </div>
@@ -1613,11 +1666,11 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
           </div>
         </div>
         <div class="chat-header-actions">
-          <div class="toggle-wrap" onclick="toggleExcludeSelected()">
+          <div id="btnExclSelected" class="toggle-wrap">
             <span id="exclLabel">Сохранять удалёнки</span>
             <div id="exclSwitch" class="switch on"></div>
           </div>
-          <button class="btn-ghost" onclick="purgeSelected()">Очистить</button>
+          <button id="btnPurgeSelected" class="btn-ghost">Очистить</button>
         </div>
       </div>
       <div id="feed" class="feed">
@@ -1632,7 +1685,7 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       <div style="display:flex;gap:8px">
         <input id="trackUid" class="input" style="width:160px" placeholder="User ID">
         <input id="trackLbl" class="input" style="width:160px" placeholder="Имя (опц.)">
-        <button class="btn" onclick="addTracked()">Добавить</button>
+        <button id="btnAddTracked" class="btn">Добавить</button>
       </div>
     </div>
     <div id="trackerBody" class="grid-cards"></div>
@@ -1641,7 +1694,7 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   <div id="tabSchedule" class="panel-full hidden">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px">
       <h2 style="margin:0;font-size:18px">Запланированные выходы в онлайн</h2>
-      <div class="switch-wrap" onclick="toggleAlwaysOnline()">
+      <div id="btnAlwaysOnline" class="switch-wrap">
         <div id="alwaysOnSwitch" class="switch"></div>
         <span id="alwaysOnLabel">Онлайн 24/7: Выкл</span>
       </div>
@@ -1652,7 +1705,7 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   <div id="tabNotify" class="panel-full hidden">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px">
       <h2 style="margin:0;font-size:18px">Искусственные уведомления (ПК + Телефон)</h2>
-      <button class="btn-ghost" onclick="requestWebNotifyPerm()">🔔 Разрешить уведомления в браузере</button>
+      <button id="btnReqNotify" class="btn-ghost">🔔 Разрешить уведомления в браузере</button>
     </div>
     <div class="mini-card" style="display:flex;flex-direction:column;gap:10px;max-width:560px">
       <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -1661,8 +1714,8 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       </div>
       <input id="fnText" class="input" placeholder="Текст сообщения...">
       <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-        <input id="fnAvatarFile" type="file" accept="image/*" style="font-size:12px;color:var(--muted)" onchange="readFakeAvatar(event)">
-        <button class="btn" onclick="createFakeNotification()">Запланировать уведомление</button>
+        <input id="fnAvatarFile" type="file" accept="image/*" style="font-size:12px;color:var(--muted)">
+        <button id="btnCreateNotify" class="btn">Запланировать уведомление</button>
       </div>
     </div>
     <div id="notifyBody" class="grid-cards"></div>
@@ -1671,38 +1724,41 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   <div id="tabAccounts" class="panel-full hidden">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px">
       <h2 style="margin:0;font-size:18px">Подключённые аккаунты Telegram (24/7 Cloud)</h2>
-      <button class="btn-ghost" onclick="loadAccounts()">Обновить</button>
+      <button id="btnRefreshAccounts" class="btn-ghost">Обновить</button>
     </div>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;margin-bottom:18px">
       <div class="mini-card" style="display:flex;flex-direction:column;gap:10px">
         <div style="font-weight:700">Добавить аккаунт по номеру телефона</div>
         <div id="accStepPhone" style="display:flex;gap:8px">
           <input id="accPhone" class="input" placeholder="+79991234567">
-          <button class="btn" onclick="startAccountLogin()">Получить код</button>
+          <button id="btnAccStart" class="btn">Получить код</button>
         </div>
         <div id="accStepCode" class="hidden" style="display:flex;gap:8px">
           <input id="accCode" class="input" placeholder="Код из Telegram">
-          <button class="btn" onclick="verifyAccountCode()">Войти</button>
+          <button id="btnAccCode" class="btn">Войти</button>
         </div>
         <div id="accStepPass" class="hidden" style="display:flex;gap:8px">
           <input id="accPass" class="input" type="password" placeholder="Облачный пароль (2FA)">
-          <button class="btn" onclick="verifyAccountPass()">Подтвердить 2FA</button>
+          <button id="btnAccPass" class="btn">Подтвердить 2FA</button>
         </div>
         <div id="accLoginStatus" style="font-size:12px;color:var(--muted)"></div>
       </div>
       <div class="mini-card" style="display:flex;flex-direction:column;gap:10px">
         <div style="font-weight:700">Быстрый импорт сессии (TG_SESSION_B64)</div>
         <input id="accSessB64" class="input" placeholder="Вставьте base64-строку сессии...">
-        <button class="btn-ghost" onclick="importAccountSession()">Импортировать сессию</button>
+        <button id="btnAccImport" class="btn-ghost">Импортировать сессию</button>
       </div>
     </div>
     <div id="accountsBody" class="grid-cards"></div>
   </div>
 </div>
 
-<div id="lightbox" class="lightbox hidden" onclick="closeLightbox()"><img id="lightboxImg" src="" alt=""></div>
-<script>
-let chats = [];
+<div id="lightbox" class="lightbox hidden"><img id="lightboxImg" src="" alt=""></div>
+<script src="/app.js"></script>
+</body>
+</html>"##;
+
+const APP_JS: &str = r##"let chats = [];
 let events = [];
 let selectedChatId = null;
 let filterMode = 'all';
@@ -1746,14 +1802,14 @@ function avatarHtml(chat) {
   const init = esc(initials(chat.title, chat.chat_id));
   const bg = gradFor(chat.chat_id);
   if (chat.has_avatar) {
-    return `<div class="avatar" style="background:${bg}"><img src="/api/v1/chats/${chat.chat_id}/avatar" onerror="this.remove()"><span>${init}</span></div>`;
+    return `<div class="avatar" style="background:${bg}"><img class="avatar-img" src="/api/v1/chats/${chat.chat_id}/avatar"><span>${init}</span></div>`;
   }
   return `<div class="avatar" style="background:${bg}">${init}</div>`;
 }
 
 async function checkAuthAndBoot() {
   try {
-    const r = await fetch('/health', { credentials: 'same-origin' });
+    const r = await fetch('/api/v1/status', { credentials: 'same-origin' });
     const h = await r.json();
     if (h.auth_ok) {
       showApp(h);
@@ -1781,7 +1837,7 @@ async function doLogin(e) {
     return;
   }
   document.getElementById('tokInput').value = '';
-  const hr = await fetch('/health', { credentials: 'same-origin' });
+  const hr = await fetch('/api/v1/status', { credentials: 'same-origin' });
   showApp(await hr.json());
 }
 
@@ -1811,7 +1867,7 @@ function applyHealth(h) {
 
 async function refreshHealth() {
   try {
-    const r = await fetch('/health', { credentials: 'same-origin' });
+    const r = await fetch('/api/v1/status', { credentials: 'same-origin' });
     const h = await r.json();
     if (!h.auth_ok) { location.reload(); return; }
     applyHealth(h);
@@ -1919,8 +1975,8 @@ function renderChats() {
     const name = c.title || `Chat ${c.chat_id}`;
     const time = fmtTime(c.last_event_at);
     const excl = c.is_excluded ? '<span class="badge-excl">ИСКЛ.</span>' : '';
-    const chk = bulkMode ? `<input class="chat-check" type="checkbox" ${bulkSelected.has(c.chat_id) ? 'checked' : ''} onclick="toggleBulkItem(${c.chat_id}, event)">` : '';
-    return `<div class="chat-item ${c.chat_id === selectedChatId ? 'active' : ''}" onclick="selectChat(${c.chat_id})">
+    const chk = bulkMode ? `<input class="chat-check" type="checkbox" ${bulkSelected.has(c.chat_id) ? 'checked' : ''} data-bulk-check="${c.chat_id}">` : '';
+    return `<div class="chat-item ${c.chat_id === selectedChatId ? 'active' : ''}" data-select-chat="${c.chat_id}">
       ${chk}
       ${avatarHtml(c)}
       <div class="chat-meta">
@@ -1988,7 +2044,7 @@ function renderFeed() {
     const hasText = Boolean((e.text && e.text.length) || (e.new_text && e.new_text.length));
     const isVisualMedia = mediaKind === 'photo' || mediaKind === 'sticker' || mediaKind === 'image' || !hasText;
     const mediaHtml = isVisualMedia
-      ? `<div class="msg-media"><img class="msg-media-img" src="/api/v1/media/${e.chat_id}/${e.message_id}" loading="lazy" alt="" onerror="this.parentElement.style.display='none';const fb=this.parentElement.nextElementSibling;if(fb&&fb.classList.contains('msg-fallback'))fb.classList.remove('hidden');" onclick="openLightbox(this.src)" /></div>`
+      ? `<div class="msg-media"><img class="msg-media-img" src="/api/v1/media/${e.chat_id}/${e.message_id}" loading="lazy" alt="" data-lightbox="1" /></div>`
       : '';
     const fallbackHtml = !hasText
       ? `<div class="msg-body msg-fallback ${isVisualMedia ? 'hidden' : ''}" style="color:var(--muted)">📎 Медиафайл</div>`
@@ -2043,16 +2099,31 @@ async function purgeSelected() {
 }
 
 async function downloadBackup() {
-  window.location.href = '/api/v1/backup';
+  const tok = prompt('Подтвердите SYNC_AUTH_TOKEN для скачивания бэкапа:');
+  if (!tok) return;
+  const r = await fetch('/api/v1/backup', {
+    credentials: 'same-origin',
+    headers: { 'X-Nexogram-Confirm': tok.trim() }
+  });
+  if (!r.ok) { alert('Ошибка подтверждения токена или скачивания'); return; }
+  const blob = await r.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'nexogram_backup.json';
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
 async function restoreBackup(ev) {
   const file = ev.target.files[0];
   if (!file) return;
+  const tok = prompt('Подтвердите SYNC_AUTH_TOKEN для восстановления БД:');
+  if (!tok) return;
   const text = await file.text();
   const r = await fetch('/api/v1/backup/restore', {
     method: 'POST', credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Nexogram-Confirm': tok.trim() },
     body: text
   });
   if (r.ok) {
@@ -2198,7 +2269,7 @@ async function loadFakeNotifications() {
         <div style="font-size:13px;margin:2px 0">${esc(n.text)}</div>
         <div style="font-size:11px;color:var(--muted)">${new Date(n.trigger_at_unix * 1000).toLocaleString()} · ПК: ${n.fired_desktop ? '✅' : '⏳'} · Web: ${n.fired_web ? '✅' : '⏳'}</div>
       </div>
-      <button class="btn-ghost" onclick="deleteFakeNotification(${n.id})">✕</button>
+      <button class="btn-ghost" data-del-notify="${n.id}">✕</button>
     </div>
   `).join('') || '<div style="color:var(--muted)">Нет запланированных уведомлений</div>';
 }
@@ -2244,7 +2315,7 @@ async function loadAccounts() {
           <div style="font-weight:700">${fname} <span style="color:var(--accent)">${uname}</span></div>
           <div style="font-size:12px;color:var(--muted)">ID: ${a.user_id || '—'} ${a.phone ? '· ' + esc(a.phone) : ''}</div>
         </div>
-        <button class="btn-danger" onclick="deleteAccount(${a.id})">Удалить</button>
+        <button class="btn-danger" data-del-account="${a.id}">Удалить</button>
       </div>
     `;
   }).join('') || '<div style="color:var(--muted)">Нет подключённых аккаунтов. Добавьте первый выше.</div>';
@@ -2338,9 +2409,67 @@ async function deleteAccount(id) {
 checkAuthAndBoot();
 setInterval(refreshHealth, 15000);
 setInterval(pollFakeNotifications, 5000);
-</script>
-</body>
-</html>"##;
+
+document.addEventListener('DOMContentLoaded', () => {
+  document.getElementById('loginForm').addEventListener('submit', doLogin);
+  document.querySelectorAll('.tab[data-tab]').forEach(btn => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab, btn));
+  });
+  document.getElementById('tgAccountPill').addEventListener('click', () => {
+    const accTab = document.querySelector('.tab[data-tab="accounts"]');
+    if (accTab) switchTab('accounts', accTab);
+  });
+  document.getElementById('btnBackup').addEventListener('click', downloadBackup);
+  document.getElementById('btnRestore').addEventListener('click', () => document.getElementById('restoreFile').click());
+  document.getElementById('restoreFile').addEventListener('change', restoreBackup);
+  document.getElementById('btnLogout').addEventListener('click', doLogout);
+  document.getElementById('searchBox').addEventListener('input', () => { renderChats(); renderFeed(); });
+  document.getElementById('fAll').addEventListener('click', () => setFilter('all'));
+  document.getElementById('fExcl').addEventListener('click', () => setFilter('excluded'));
+  document.getElementById('bulkToggleBtn').addEventListener('click', toggleBulkMode);
+  document.getElementById('btnBulkAll').addEventListener('click', selectAllFiltered);
+  document.getElementById('btnBulkExcl').addEventListener('click', () => bulkExclude(false));
+  document.getElementById('btnBulkPurge').addEventListener('click', () => bulkExclude(true));
+  document.getElementById('btnExclSelected').addEventListener('click', toggleExcludeSelected);
+  document.getElementById('btnPurgeSelected').addEventListener('click', purgeSelected);
+  document.getElementById('btnAddTracked').addEventListener('click', addTracked);
+  document.getElementById('btnAlwaysOnline').addEventListener('click', toggleAlwaysOnline);
+  document.getElementById('btnReqNotify').addEventListener('click', requestWebNotifyPerm);
+  document.getElementById('fnAvatarFile').addEventListener('change', readFakeAvatar);
+  document.getElementById('btnCreateNotify').addEventListener('click', createFakeNotification);
+  document.getElementById('btnRefreshAccounts').addEventListener('click', loadAccounts);
+  document.getElementById('btnAccStart').addEventListener('click', startAccountLogin);
+  document.getElementById('btnAccCode').addEventListener('click', verifyAccountCode);
+  document.getElementById('btnAccPass').addEventListener('click', verifyAccountPass);
+  document.getElementById('btnAccImport').addEventListener('click', importAccountSession);
+  document.getElementById('lightbox').addEventListener('click', closeLightbox);
+
+  document.addEventListener('click', (e) => {
+    const chk = e.target.closest('[data-bulk-check]');
+    if (chk) { toggleBulkItem(Number(chk.dataset.bulkCheck), e); return; }
+    const chatEl = e.target.closest('[data-select-chat]');
+    if (chatEl) { selectChat(Number(chatEl.dataset.selectChat)); return; }
+    const lb = e.target.closest('img[data-lightbox]');
+    if (lb) { openLightbox(lb.src); return; }
+    const dn = e.target.closest('[data-del-notify]');
+    if (dn) { deleteFakeNotification(Number(dn.dataset.delNotify)); return; }
+    const da = e.target.closest('[data-del-account]');
+    if (da) { deleteAccount(Number(da.dataset.delAccount)); return; }
+  });
+
+  document.addEventListener('error', (e) => {
+    const img = e.target;
+    if (!(img instanceof HTMLImageElement)) return;
+    if (img.classList.contains('avatar-img')) {
+      img.remove();
+    } else if (img.classList.contains('msg-media-img')) {
+      if (img.parentElement) img.parentElement.style.display = 'none';
+      const fb = img.parentElement ? img.parentElement.nextElementSibling : null;
+      if (fb && fb.classList.contains('msg-fallback')) fb.classList.remove('hidden');
+    }
+  }, true);
+});
+"##;
 
 #[cfg(test)]
 mod tests {
@@ -2410,49 +2539,47 @@ mod tests {
         );
         let app = build_router(state);
 
-        // 1. Missing token -> auth_ok: false
-        let no_tok = app
+        // 1. Public /health only exposes status=ok
+        let pub_h = app
             .clone()
             .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(no_tok.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(no_tok.into_body(), usize::MAX).await.unwrap();
-        let h: HealthResponse = serde_json::from_slice(&body).unwrap();
-        assert!(!h.auth_ok);
-        assert!(!h.tg_connected);
+        assert_eq!(pub_h.status(), StatusCode::OK);
+        let pub_json: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(pub_h.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(pub_json["status"], "ok");
+        assert!(pub_json.get("version").is_none());
+        assert!(pub_json.get("tg_connected").is_none());
 
-        // 2. Wrong token -> auth_ok: false
+        // 2. Wrong token on /api/v1/status -> 401
         let bad_tok = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/health")
+                    .uri("/api/v1/status")
                     .header("Authorization", "Bearer wrong")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        let body = axum::body::to_bytes(bad_tok.into_body(), usize::MAX).await.unwrap();
-        let h: HealthResponse = serde_json::from_slice(&body).unwrap();
-        assert!(!h.auth_ok);
+        assert_eq!(bad_tok.status(), StatusCode::UNAUTHORIZED);
 
-        // 3. Valid token -> auth_ok: true
+        // 3. Valid token on /api/v1/status -> auth_ok: true
         let ok_tok = app
             .oneshot(
                 Request::builder()
-                    .uri("/health")
+                    .uri("/api/v1/status")
                     .header("Authorization", "Bearer super-secret")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        let body = axum::body::to_bytes(ok_tok.into_body(), usize::MAX).await.unwrap();
-        let h: HealthResponse = serde_json::from_slice(&body).unwrap();
-        assert!(h.auth_ok);
-        assert!(h.tg_connected);
+        assert_eq!(ok_tok.status(), StatusCode::OK);
+        let h: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(ok_tok.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(h["auth_ok"], true);
+        assert_eq!(h["tg_connected"], true);
     }
 
     #[tokio::test]
@@ -2665,7 +2792,7 @@ mod tests {
         );
         let app = build_router(state);
 
-        // Unauthenticated /health hides archived_count and tg_connected
+        // Unauthenticated /health hides version, archived_count, and tg_connected
         let h_unauth = app
             .clone()
             .oneshot(
@@ -2681,15 +2808,16 @@ mod tests {
             h_unauth.headers().get(header::X_FRAME_OPTIONS).unwrap(),
             "DENY"
         );
+        assert!(h_unauth.headers().contains_key(header::STRICT_TRANSPORT_SECURITY));
         let hb: serde_json::Value = serde_json::from_slice(
             &axum::body::to_bytes(h_unauth.into_body(), usize::MAX)
                 .await
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(hb["auth_ok"], false);
-        assert_eq!(hb["archived_count"], 0);
-        assert_eq!(hb["tg_connected"], false);
+        assert_eq!(hb["status"], "ok");
+        assert!(hb.get("version").is_none());
+        assert!(hb.get("tg_connected").is_none());
 
         // Login sets HttpOnly cookie
         let login = app
