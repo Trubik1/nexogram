@@ -15,6 +15,13 @@ impl SyncDb {
             .connect(database_url)
             .await?;
 
+        sqlx::query("PRAGMA journal_mode = WAL;")
+            .execute(&pool)
+            .await?;
+        sqlx::query("PRAGMA busy_timeout = 5000;")
+            .execute(&pool)
+            .await?;
+
         let db = Self { pool };
         db.migrate().await?;
         Ok(db)
@@ -1409,4 +1416,275 @@ pub struct ScheduledOnlineTask {
     pub duration_sec: i64,
     pub label: String,
     pub status: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    async fn memory_db() -> SyncDb {
+        SyncDb::connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite should connect")
+    }
+
+    fn at(offset_secs: i64) -> DateTime<Utc> {
+        Utc.timestamp_opt(1_700_000_000 + offset_secs, 0)
+            .single()
+            .expect("valid timestamp")
+    }
+
+    fn pushed(chat_id: i64, message_id: i32, kind: MessageEventKind, text: &str) -> PushEventItem {
+        PushEventItem {
+            chat_id,
+            message_id,
+            sender_id: 777,
+            kind,
+            text: text.to_string(),
+            new_text: None,
+            message_date: at(0),
+        }
+    }
+
+    async fn table_names(db: &SyncDb) -> Vec<String> {
+        let rows = sqlx::query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .expect("read sqlite_master");
+        rows.iter().map(|r| r.get::<String, _>("name")).collect()
+    }
+
+    fn expected_tables() -> Vec<String> {
+        [
+            "archived_events",
+            "cached_messages",
+            "chat_metadata",
+            "excluded_chats",
+            "fake_notifications",
+            "kv_store",
+            "message_media",
+            "scheduled_online_tasks",
+            "tg_accounts",
+            "tracked_users",
+            "user_status_events",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn migrate_creates_expected_schema() {
+        let db = memory_db().await;
+
+        assert_eq!(table_names(&db).await, expected_tables());
+        assert_eq!(db.count_archived().await.unwrap(), 0);
+
+        let index_exists: i64 = sqlx::query(
+            "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'index' AND name = 'idx_archived_events_seq'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+        .get("cnt");
+        assert_eq!(index_exists, 1);
+    }
+
+    #[tokio::test]
+    async fn migrate_is_idempotent() {
+        let db = memory_db().await;
+        db.migrate().await.expect("second migrate");
+        db.migrate().await.expect("third migrate");
+
+        assert_eq!(table_names(&db).await, expected_tables());
+        assert_eq!(db.count_archived().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn cached_message_delete_archives_text_and_vault_media() {
+        let db = memory_db().await;
+        let media = VaultMediaRef {
+            vault_chat_id: -1009,
+            vault_message_id: 12,
+            media_kind: "voice".to_string(),
+            file_name: Some("audio.ogg".to_string()),
+        };
+        db.cache_message(-100123, 42, 777, "burn after reading", Some(&media), at(5))
+            .await
+            .unwrap();
+
+        let event = db
+            .record_delete(Some(-100123), 42, None)
+            .await
+            .unwrap()
+            .expect("cached message should be archived on delete");
+
+        assert_eq!(event.kind, MessageEventKind::Deleted);
+        assert_eq!(event.chat_id, -100123);
+        assert_eq!(event.message_id, 42);
+        assert_eq!(event.sender_id, 777);
+        assert_eq!(event.text, "burn after reading");
+        assert_eq!(event.new_text, None);
+        assert_eq!(event.message_date, at(5));
+        assert!(event.seq > 0);
+        assert_eq!(
+            event.vault_media.as_ref().map(|v| v.file_name.as_deref()),
+            Some(Some("audio.ogg"))
+        );
+
+        let (events, has_more) = db.fetch_since(0, 10).await.unwrap();
+        assert!(!has_more);
+        assert_eq!(events, vec![event]);
+        assert_eq!(db.count_archived().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn record_delete_without_cached_message_archives_nothing() {
+        let db = memory_db().await;
+
+        assert!(db.record_delete(Some(1), 999, None).await.unwrap().is_none());
+        assert!(db.record_delete(None, 999, None).await.unwrap().is_none());
+        assert_eq!(db.count_archived().await.unwrap(), 0);
+
+        db.cache_message(7, 3, 8, "known", None, at(1))
+            .await
+            .unwrap();
+        let event = db
+            .record_delete(None, 3, None)
+            .await
+            .unwrap()
+            .expect("chat id should be resolved from cache");
+        assert_eq!(event.chat_id, 7);
+        assert_eq!(event.text, "known");
+    }
+
+    #[tokio::test]
+    async fn record_edit_skips_noops_and_updates_cache() {
+        let db = memory_db().await;
+
+        assert!(db.record_edit(5, 1, "revised").await.unwrap().is_none());
+
+        db.cache_message(5, 1, 9, "original", None, at(2))
+            .await
+            .unwrap();
+        assert!(db
+            .record_edit(5, 1, "original")
+            .await
+            .unwrap()
+            .is_none());
+
+        let event = db
+            .record_edit(5, 1, "revised")
+            .await
+            .unwrap()
+            .expect("changed text should produce an event");
+        assert_eq!(event.kind, MessageEventKind::Edited);
+        assert_eq!(event.text, "original");
+        assert_eq!(event.new_text.as_deref(), Some("revised"));
+        assert_eq!(event.sender_id, 9);
+        assert_eq!(db.count_archived().await.unwrap(), 1);
+
+        let deleted = db
+            .record_delete(Some(5), 1, None)
+            .await
+            .unwrap()
+            .expect("message still cached");
+        assert_eq!(deleted.text, "revised");
+    }
+
+    #[tokio::test]
+    async fn insert_pushed_event_is_idempotent_per_payload() {
+        let db = memory_db().await;
+        let item = pushed(-1001, 10, MessageEventKind::Deleted, "gone");
+
+        let first = db
+            .insert_pushed_event(&item)
+            .await
+            .unwrap()
+            .expect("first insert");
+        assert_eq!(first.kind, MessageEventKind::Deleted);
+        assert_eq!(first.text, "gone");
+
+        assert!(db.insert_pushed_event(&item).await.unwrap().is_none());
+        assert_eq!(db.count_archived().await.unwrap(), 1);
+
+        assert!(db
+            .insert_pushed_event(&pushed(-1001, 10, MessageEventKind::Edited, "gone"))
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(db.count_archived().await.unwrap(), 2);
+
+        assert!(db
+            .insert_pushed_event(&pushed(-1001, 10, MessageEventKind::Deleted, "other"))
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(db.count_archived().await.unwrap(), 3);
+
+        assert!(db
+            .insert_pushed_event(&pushed(-1002, 10, MessageEventKind::Deleted, "gone"))
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(db.count_archived().await.unwrap(), 4);
+    }
+
+    #[tokio::test]
+    async fn fetch_since_paginates_in_sequence_order() {
+        let db = memory_db().await;
+        for message_id in 0..5 {
+            db.insert_pushed_event(&pushed(-100, message_id, MessageEventKind::Deleted, &format!("msg-{message_id}")))
+                .await
+                .unwrap()
+                .expect("insert event");
+        }
+
+        let (page1, more1) = db.fetch_since(0, 2).await.unwrap();
+        assert_eq!(page1.len(), 2);
+        assert!(more1);
+        assert!(page1[0].seq < page1[1].seq);
+        assert_eq!(page1[0].text, "msg-0");
+        assert_eq!(page1[1].text, "msg-1");
+
+        let (page2, more2) = db.fetch_since(page1[1].seq, 2).await.unwrap();
+        assert_eq!(page2.len(), 2);
+        assert!(more2);
+        assert!(page2[0].seq > page1[1].seq);
+        assert_eq!(page2[0].text, "msg-2");
+        assert_eq!(page2[1].text, "msg-3");
+
+        let (page3, more3) = db.fetch_since(page2[1].seq, 2).await.unwrap();
+        assert_eq!(page3.len(), 1);
+        assert!(!more3);
+        assert_eq!(page3[0].text, "msg-4");
+
+        let (empty, more4) = db.fetch_since(page3[0].seq, 2).await.unwrap();
+        assert!(empty.is_empty());
+        assert!(!more4);
+
+        let (exact, exact_more) = db.fetch_since(0, 5).await.unwrap();
+        assert_eq!(exact.len(), 5);
+        assert!(!exact_more);
+
+        let seqs: Vec<i64> = exact.iter().map(|e| e.seq).collect();
+        let mut sorted = seqs.clone();
+        sorted.sort_unstable();
+        assert_eq!(seqs, sorted);
+    }
+
+    #[tokio::test]
+    async fn kv_store_roundtrips_and_overwrites() {
+        let db = memory_db().await;
+
+        assert_eq!(db.get_kv("missing").await.unwrap(), None);
+
+        db.set_kv("device", "pc").await.unwrap();
+        db.set_kv("device", "phone").await.unwrap();
+        assert_eq!(db.get_kv("device").await.unwrap().as_deref(), Some("phone"));
+        assert_eq!(db.get_kv("other").await.unwrap(), None);
+    }
 }
