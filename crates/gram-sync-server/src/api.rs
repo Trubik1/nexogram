@@ -288,6 +288,13 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/ws/v1/stream", get(ws_handler))
         .route("/ws/v1/status-stream", get(ws_status_handler))
+        .route("/api/v1/app/version", get(app_version_handler))
+        .route("/api/v1/app/publish", post(app_publish_handler))
+        .route(
+            "/api/v1/app/upload",
+            post(app_upload_handler).layer(axum::extract::DefaultBodyLimit::max(160 * 1024 * 1024)),
+        )
+        .route("/api/v1/app/download", get(app_download_handler))
         .layer(middleware::from_fn_with_state(state.clone(), security_middleware))
         .with_state(state)
 }
@@ -2470,6 +2477,106 @@ document.addEventListener('DOMContentLoaded', () => {
   }, true);
 });
 "##;
+
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+struct AppReleaseInfo {
+    #[serde(rename = "versionCode")]
+    version_code: i64,
+    #[serde(rename = "versionName")]
+    version_name: String,
+    #[serde(rename = "downloadUrl")]
+    download_url: String,
+    changelog: String,
+}
+
+async fn app_version_handler(State(state): State<AppState>) -> impl IntoResponse {
+    if let Ok(Some(raw)) = state.db.get_kv("app_latest_release").await {
+        if let Ok(info) = serde_json::from_str::<AppReleaseInfo>(&raw) {
+            return (StatusCode::OK, Json(info)).into_response();
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(AppReleaseInfo {
+            version_code: 0,
+            version_name: "13.2.2".to_string(),
+            download_url: String::new(),
+            changelog: String::new(),
+        }),
+    )
+        .into_response()
+}
+
+async fn app_publish_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<AppReleaseInfo>,
+) -> impl IntoResponse {
+    if !is_authorized(&headers, &state) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match serde_json::to_string(&payload) {
+        Ok(raw) => match state.db.set_kv("app_latest_release", &raw).await {
+            Ok(_) => (StatusCode::OK, Json(payload)).into_response(),
+            Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        },
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+async fn app_upload_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    if !is_authorized(&headers, &state) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if body.is_empty() {
+        return (StatusCode::BAD_REQUEST, "empty apk").into_response();
+    }
+    let path = std::env::temp_dir().join("nexogram-latest.apk");
+    if let Err(err) = tokio::fs::write(&path, &body).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "size": body.len(),
+            "downloadUrl": "/api/v1/app/download"
+        })),
+    )
+        .into_response()
+}
+
+async fn app_download_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let path = std::env::temp_dir().join("nexogram-latest.apk");
+    if let Ok(bytes) = tokio::fs::read(&path).await {
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/vnd.android.package-archive"),
+        );
+        resp_headers.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment; filename=\"Nexogram-latest.apk\""),
+        );
+        return (StatusCode::OK, resp_headers, bytes).into_response();
+    }
+    if let Ok(Some(raw)) = state.db.get_kv("app_latest_release").await {
+        if let Ok(info) = serde_json::from_str::<AppReleaseInfo>(&raw) {
+            if !info.download_url.is_empty() && info.download_url != "/api/v1/app/download" {
+                if let Ok(val) = HeaderValue::from_str(&info.download_url) {
+                    let mut resp_headers = HeaderMap::new();
+                    resp_headers.insert(header::LOCATION, val);
+                    return (StatusCode::FOUND, resp_headers).into_response();
+                }
+            }
+        }
+    }
+    (StatusCode::NOT_FOUND, "No APK uploaded yet").into_response()
+}
 
 #[cfg(test)]
 mod tests {
