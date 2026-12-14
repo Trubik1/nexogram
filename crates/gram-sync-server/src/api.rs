@@ -17,7 +17,7 @@ use gram_protocol::{
 use serde::Deserialize;
 use std::{
     collections::{hash_map::RandomState, HashMap, HashSet},
-    hash::BuildHasher,
+    hash::{BuildHasher, Hasher},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
@@ -140,24 +140,20 @@ impl AppState {
         self
     }
 
-    fn session_token(&self) -> String {
-        let mut h: [u64; 4] = [
-            0xcbf2_9ce4_8422_2325,
-            0x9e37_79b9_7f4a_7c15,
-            0xbf58_476d_1ce4_e5b9,
-            0x94d0_49bb_1331_11eb,
-        ];
-        for (idx, &b) in self.auth_token.as_bytes().iter().enumerate() {
-            for lane in 0..4 {
-                h[lane] ^= (b as u64).wrapping_add((idx as u64).wrapping_mul(0x517c_c1b7_2722_0a95 ^ (lane as u64)));
-                h[lane] = h[lane].wrapping_mul(0x100_0000_01b3).rotate_left(((lane * 7) + 13) as u32);
-            }
+    fn generate_session_id(&self) -> String {
+        let seq = self.seq_counter.fetch_add(1, Ordering::Relaxed);
+        let mut out = String::with_capacity(64);
+        for i in 0..4u64 {
+            let mut hasher = RandomState::new().build_hasher();
+            hasher.write_u64(seq ^ i);
+            let word = hasher.finish();
+            out.push_str(&format!("{word:016x}"));
         }
-        format!("{:016x}{:016x}{:016x}{:016x}", h[0], h[1], h[2], h[3])
+        out
     }
 
     fn create_session(&self) -> String {
-        let sid = self.session_token();
+        let sid = self.generate_session_id();
         if let Ok(mut s) = self.sessions.lock() {
             s.insert(sid.clone());
         }
@@ -165,10 +161,6 @@ impl AppState {
     }
 
     fn has_session(&self, sid: &str) -> bool {
-        let expected = self.session_token();
-        if bool::from(expected.as_bytes().ct_eq(sid.as_bytes())) {
-            return true;
-        }
         let Ok(s) = self.sessions.lock() else {
             return false;
         };
@@ -3060,5 +3052,390 @@ mod tests {
         .unwrap();
         assert_eq!(body[0]["title"], "Test Chat");
         assert_eq!(body[0]["is_excluded"], true);
+    }
+}
+
+#[cfg(test)]
+mod api_helper_tests {
+    use super::*;
+
+    async fn auth_state(token: &str) -> AppState {
+        let db = SyncDb::connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite should connect");
+        let (tx, _) = broadcast::channel(4);
+        let (status_tx, _) = broadcast::channel(4);
+        AppState::new(
+            db,
+            token.to_string(),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            status_tx,
+        )
+    }
+
+    fn header_map(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(*name, HeaderValue::from_str(value).expect("valid header value"));
+        }
+        map
+    }
+
+    #[tokio::test]
+    async fn bearer_auth_requires_exact_scheme_and_token() {
+        let state = auth_state("s3cret-token").await;
+
+        assert!(is_authorized(
+            &header_map(&[("authorization", "Bearer s3cret-token")]),
+            &state
+        ));
+        assert!(!is_authorized(&HeaderMap::new(), &state));
+        assert!(!is_authorized(
+            &header_map(&[("authorization", "s3cret-token")]),
+            &state
+        ));
+        assert!(!is_authorized(
+            &header_map(&[("authorization", "bearer s3cret-token")]),
+            &state
+        ));
+        assert!(!is_authorized(
+            &header_map(&[("authorization", "Basic s3cret-token")]),
+            &state
+        ));
+        assert!(!is_authorized(
+            &header_map(&[("authorization", "Bearer s3cret-tokenx")]),
+            &state
+        ));
+        assert!(!is_authorized(
+            &header_map(&[("authorization", "Bearer  s3cret-token")]),
+            &state
+        ));
+        assert!(!is_authorized(
+            &header_map(&[("authorization", "Bearer ")]),
+            &state
+        ));
+        assert!(!is_authorized(&header_map(&[("authorization", "")]), &state));
+    }
+
+    #[tokio::test]
+    async fn bearer_auth_rejects_non_utf8_header() {
+        let state = auth_state("tok").await;
+        let mut map = HeaderMap::new();
+        map.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_bytes(b"Bearer \xFF").expect("opaque header bytes"),
+        );
+
+        assert!(!is_authorized(&map, &state));
+    }
+
+    #[tokio::test]
+    async fn session_cookie_grants_and_revoke_removes_access() {
+        let state = auth_state("tok").await;
+        let sid = "registered-session-id".to_string();
+        state
+            .sessions
+            .lock()
+            .expect("session set lock")
+            .insert(sid.clone());
+
+        let mut authorized = HeaderMap::new();
+        authorized.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("theme=dark; nexogram_session={sid}; x=1")).unwrap(),
+        );
+        assert!(is_authorized(&authorized, &state));
+
+        let wrong = header_map(&[("cookie", "nexogram_session=not-a-session")]);
+        assert!(!is_authorized(&wrong, &state));
+
+        let empty = header_map(&[("cookie", "nexogram_session=")]);
+        assert!(!is_authorized(&empty, &state));
+
+        state.remove_session(&sid);
+        assert!(!is_authorized(&authorized, &state));
+    }
+
+    #[tokio::test]
+    async fn removed_session_token_is_rejected() {
+        let state = auth_state("tok").await;
+        let sid = state.create_session();
+        let cookie = header_map(&[("cookie", &format!("nexogram_session={sid}"))]);
+        assert!(is_authorized(&cookie, &state));
+
+        state.remove_session(&sid);
+        assert!(
+            !is_authorized(&cookie, &state),
+            "removed session id must no longer be accepted"
+        );
+    }
+
+    #[test]
+    fn extract_cookie_parses_only_the_named_value() {
+        let mut map = HeaderMap::new();
+        map.insert(
+            header::COOKIE,
+            HeaderValue::from_static("a=1; nexogram_session=abc123; z=9"),
+        );
+        assert_eq!(extract_cookie(&map, "nexogram_session"), Some("abc123"));
+
+        map.insert(
+            header::COOKIE,
+            HeaderValue::from_static("nexogram_session= padded "),
+        );
+        assert_eq!(
+            extract_cookie(&map, "nexogram_session"),
+            Some(" padded"),
+            "the pair is trimmed, but whitespace inside the value is preserved"
+        );
+
+        map.insert(header::COOKIE, HeaderValue::from_static("xnexogram_session=1"));
+        assert_eq!(extract_cookie(&map, "nexogram_session"), None);
+
+        map.insert(header::COOKIE, HeaderValue::from_static("nexogram_session_x=1"));
+        assert_eq!(extract_cookie(&map, "nexogram_session"), None);
+
+        let mut empty = HeaderMap::new();
+        empty.insert(header::COOKIE, HeaderValue::from_static("nexogram_session="));
+        assert_eq!(extract_cookie(&empty, "nexogram_session"), Some(""));
+
+        assert_eq!(extract_cookie(&HeaderMap::new(), "nexogram_session"), None);
+
+        let mut invalid = HeaderMap::new();
+        invalid.insert(
+            header::COOKIE,
+            HeaderValue::from_bytes(b"nexogram_session=\xFF").expect("opaque header bytes"),
+        );
+        assert_eq!(extract_cookie(&invalid, "nexogram_session"), None);
+    }
+
+    #[test]
+    fn extract_client_ip_prefers_forwarded_header() {
+        let mut map = HeaderMap::new();
+        assert_eq!(extract_client_ip(&map), "local");
+
+        map.insert("x-real-ip", HeaderValue::from_static(" 10.0.0.9 "));
+        assert_eq!(extract_client_ip(&map), "10.0.0.9");
+
+        map.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.7, 10.0.0.9"),
+        );
+        assert_eq!(extract_client_ip(&map), "203.0.113.7");
+
+        map.insert("x-forwarded-for", HeaderValue::from_static(" , 10.0.0.9"));
+        assert_eq!(extract_client_ip(&map), "10.0.0.9");
+
+        map.remove("x-real-ip");
+        map.insert("x-forwarded-for", HeaderValue::from_static(", ,"));
+        assert_eq!(extract_client_ip(&map), "local");
+    }
+
+    #[test]
+    fn rate_limiter_blocks_after_five_failures_and_resets() {
+        let limiter = RateLimiter::new();
+
+        assert!(!limiter.is_blocked("198.51.100.4"));
+        for attempt in 1..5 {
+            assert!(
+                !limiter.record_failure("198.51.100.4"),
+                "failure {attempt} should be below the threshold"
+            );
+        }
+        assert!(!limiter.is_blocked("198.51.100.4"));
+
+        assert!(limiter.record_failure("198.51.100.4"));
+        assert!(limiter.is_blocked("198.51.100.4"));
+        assert!(!limiter.is_blocked("198.51.100.5"));
+
+        limiter.reset("198.51.100.4");
+        assert!(!limiter.is_blocked("198.51.100.4"));
+        assert!(!limiter.record_failure("198.51.100.4"));
+    }
+
+    #[test]
+    fn sync_query_defaults_and_type_errors() {
+        let query: SyncQuery = serde_json::from_str("{}").expect("empty query uses defaults");
+        assert_eq!(query.since, 0);
+        assert_eq!(query.limit, 100);
+
+        let query: SyncQuery = serde_json::from_str(r#"{"since":7}"#).expect("since only");
+        assert_eq!(query.since, 7);
+        assert_eq!(query.limit, 100);
+
+        let query: SyncQuery =
+            serde_json::from_str(r#"{"since":7,"limit":5}"#).expect("explicit values");
+        assert_eq!((query.since, query.limit), (7, 5));
+
+        assert!(serde_json::from_str::<SyncQuery>(r#"{"since":"7"}"#).is_err());
+        assert!(serde_json::from_str::<SyncQuery>(r#"{"limit":1.5}"#).is_err());
+    }
+
+    #[test]
+    fn login_payloads_require_token_and_allow_code_or_password() {
+        assert!(serde_json::from_str::<LoginRequest>("{}").is_err());
+        assert!(serde_json::from_str::<LoginRequest>(r#"{"token":null}"#).is_err());
+        let req: LoginRequest =
+            serde_json::from_str(r#"{"token":""}"#).expect("empty string is a string");
+        assert_eq!(req.token, "");
+
+        let verify: AccountLoginVerifyRequest =
+            serde_json::from_str(r#"{"login_id":"abc"}"#).expect("code/password optional");
+        assert_eq!(verify.login_id, "abc");
+        assert!(verify.code.is_none());
+        assert!(verify.password.is_none());
+
+        let verify: AccountLoginVerifyRequest =
+            serde_json::from_str(r#"{"login_id":"abc","code":null,"password":"hunter2"}"#)
+                .expect("null code is allowed");
+        assert!(verify.code.is_none());
+        assert_eq!(verify.password.as_deref(), Some("hunter2"));
+
+        assert!(serde_json::from_str::<AccountLoginVerifyRequest>(r#"{"code":"123"}"#).is_err());
+
+        assert!(serde_json::from_str::<AccountLoginStartRequest>("{}").is_err());
+        let start: AccountLoginStartRequest =
+            serde_json::from_str(r#"{"phone":"+10000000000"}"#).expect("phone required");
+        assert_eq!(start.phone, "+10000000000");
+    }
+
+    #[test]
+    fn account_import_requires_session_blob() {
+        let req: AccountImportRequest =
+            serde_json::from_str(r#"{"session_b64":"YWJj"}"#).expect("blob parsed");
+        assert_eq!(req.session_b64, "YWJj");
+
+        assert!(serde_json::from_str::<AccountImportRequest>("{}").is_err());
+        assert!(serde_json::from_str::<AccountImportRequest>(r#"{"session_b64":1}"#).is_err());
+    }
+
+    #[test]
+    fn schedule_request_defaults_duration_and_label() {
+        let req: CreateScheduleOnlineRequest =
+            serde_json::from_str(r#"{"execute_at_unix":1700000000}"#).expect("defaults applied");
+        assert_eq!(req.execute_at_unix, 1_700_000_000);
+        assert_eq!(req.duration_sec, default_duration_sec());
+        assert_eq!(req.duration_sec, 15);
+        assert_eq!(req.label, "");
+
+        let req: CreateScheduleOnlineRequest =
+            serde_json::from_str(r#"{"execute_at_unix":1,"duration_sec":90,"label":"later"}"#)
+                .expect("explicit values");
+        assert_eq!(req.execute_at_unix, 1);
+        assert_eq!(req.duration_sec, 90);
+        assert_eq!(req.label, "later");
+
+        assert!(serde_json::from_str::<CreateScheduleOnlineRequest>(r#"{"duration_sec":10}"#).is_err());
+        assert!(serde_json::from_str::<DeleteScheduleQuery>("{}").is_err());
+        let delete: DeleteScheduleQuery =
+            serde_json::from_str(r#"{"id":4}"#).expect("id required");
+        assert_eq!(delete.id, 4);
+    }
+
+    #[test]
+    fn tracker_and_always_online_payloads() {
+        let query: TrackerQuery = serde_json::from_str("{}").expect("defaults applied");
+        assert_eq!(query.user_id, None);
+        assert_eq!(query.limit, default_tracker_limit());
+        assert_eq!(query.limit, 50);
+
+        let query: TrackerQuery =
+            serde_json::from_str(r#"{"user_id":42,"limit":5}"#).expect("explicit values");
+        assert_eq!(query.user_id, Some(42));
+        assert_eq!(query.limit, 5);
+        assert!(serde_json::from_str::<TrackerQuery>(r#"{"user_id":"42"}"#).is_err());
+
+        let track: TrackUserRequest =
+            serde_json::from_str(r#"{"user_id":7}"#).expect("label defaults");
+        assert_eq!(track.user_id, 7);
+        assert_eq!(track.label, "");
+        assert!(serde_json::from_str::<TrackUserRequest>("{}").is_err());
+
+        assert!(serde_json::from_str::<UntrackQuery>("{}").is_err());
+
+        let always: AlwaysOnlineRequest =
+            serde_json::from_str(r#"{"enabled":true}"#).expect("bool required");
+        assert!(always.enabled);
+        assert!(serde_json::from_str::<AlwaysOnlineRequest>("{}").is_err());
+        assert!(serde_json::from_str::<AlwaysOnlineRequest>(r#"{"enabled":"true"}"#).is_err());
+    }
+
+    #[test]
+    fn fake_notification_payloads() {
+        let req: CreateFakeNotificationRequest = serde_json::from_str(
+            r#"{"sender_name":"Sam","text":"hi","trigger_at_unix":1700000000}"#,
+        )
+        .expect("defaults applied");
+        assert_eq!(req.sender_name, "Sam");
+        assert_eq!(req.text, "hi");
+        assert_eq!(req.avatar_base64, "");
+        assert_eq!(req.trigger_at_unix, 1_700_000_000);
+
+        assert!(serde_json::from_str::<CreateFakeNotificationRequest>(
+            r#"{"sender_name":"Sam","trigger_at_unix":1}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<CreateFakeNotificationRequest>(
+            r#"{"sender_name":"Sam","text":"hi","trigger_at_unix":"soon"}"#
+        )
+        .is_err());
+
+        let ack: AckFakeNotificationRequest = serde_json::from_str("{}").expect("target defaults");
+        assert_eq!(ack.target, "");
+        let ack: AckFakeNotificationRequest =
+            serde_json::from_str(r#"{"target":"web"}"#).expect("explicit target");
+        assert_eq!(ack.target, "web");
+    }
+
+    #[test]
+    fn ai_proxy_payload_defaults_and_messages() {
+        let req: AiProxyRequest =
+            serde_json::from_str(r#"{"provider":"openai","api_key":"k"}"#).expect("defaults");
+        assert_eq!(req.provider, "openai");
+        assert_eq!(req.api_key, "k");
+        assert_eq!(req.base_url, "");
+        assert_eq!(req.model, "");
+        assert_eq!(req.system_prompt, "");
+        assert!(req.messages.is_empty());
+
+        let req: AiProxyRequest = serde_json::from_str(
+            r#"{"provider":"openai","api_key":"k","messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .expect("messages parsed");
+        assert_eq!(req.messages.len(), 1);
+        assert_eq!(req.messages[0].role, "user");
+        assert_eq!(req.messages[0].content, "hi");
+
+        assert!(serde_json::from_str::<AiProxyRequest>(r#"{"api_key":"k"}"#).is_err());
+        assert!(serde_json::from_str::<AiProxyRequest>(
+            r#"{"provider":"openai","api_key":"k","messages":[{"role":"user"}]}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn push_payload_rejects_malformed_events() {
+        let ok: PushEventsRequest = serde_json::from_str(
+            r#"{"events":[{"chat_id":-100,"message_id":5,"sender_id":7,"kind":"deleted","text":"x","new_text":null,"message_date":"2023-11-14T22:13:20Z"}]}"#,
+        )
+        .expect("well-formed event");
+        assert_eq!(ok.events.len(), 1);
+        assert_eq!(ok.events[0].kind, gram_protocol::MessageEventKind::Deleted);
+        assert_eq!(ok.events[0].new_text, None);
+
+        let empty: PushEventsRequest =
+            serde_json::from_str(r#"{"events":[]}"#).expect("empty batch is valid");
+        assert!(empty.events.is_empty());
+
+        assert!(serde_json::from_str::<PushEventsRequest>("{}").is_err());
+        assert!(serde_json::from_str::<PushEventsRequest>(
+            r#"{"events":[{"chat_id":-100,"message_id":5,"sender_id":7,"kind":"Deleted","text":"x","new_text":null,"message_date":"2023-11-14T22:13:20Z"}]}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<PushEventsRequest>(
+            r#"{"events":[{"chat_id":-100,"message_id":5,"sender_id":7,"kind":"deleted","text":"x","new_text":null,"message_date":"not-a-date"}]}"#
+        )
+        .is_err());
     }
 }
