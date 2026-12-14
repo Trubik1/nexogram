@@ -861,6 +861,59 @@ struct AiProxyRequest {
     messages: Vec<AiProxyMessage>,
 }
 
+fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || is_cgnat
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local
+        }
+    }
+}
+
+fn validate_ai_base_url(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(trimmed).map_err(|_| "Некорректный Base URL")?;
+    if url.scheme() != "https" {
+        return Err("Base URL должен использовать HTTPS");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Base URL не должен содержать учётные данные");
+    }
+    let host = url.host_str().ok_or("Base URL должен содержать хост")?;
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+    {
+        return Err("Внутренние хосты запрещены");
+    }
+    let ip_candidate = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = ip_candidate.parse::<std::net::IpAddr>() {
+        if is_blocked_ip(ip) {
+            return Err("Приватные и локальные IP-адреса запрещены");
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
 async fn ai_proxy_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -877,6 +930,14 @@ async fn ai_proxy_handler(
     let prov = req.provider.trim().to_ascii_lowercase();
     let custom_model = req.model.trim();
     let custom_url = req.base_url.trim().trim_end_matches('/');
+    let validated_custom_url = if custom_url.is_empty() {
+        None
+    } else {
+        match validate_ai_base_url(custom_url) {
+            Ok(u) => Some(u),
+            Err(msg) => return Ok(Json(serde_json::json!({ "ok": false, "error": msg }))),
+        }
+    };
 
     let (url, model, is_gemini) = match prov.as_str() {
         "gemini" => {
@@ -889,33 +950,33 @@ async fn ai_proxy_handler(
         }
         "openai" => {
             let m = if custom_model.is_empty() { "gpt-4o-mini" } else { custom_model };
-            let b = if custom_url.is_empty() { "https://api.openai.com/v1" } else { custom_url };
+            let b = validated_custom_url.as_deref().unwrap_or("https://api.openai.com/v1");
             (format!("{b}/chat/completions"), m.to_string(), false)
         }
         "openrouter" => {
             let m = if custom_model.is_empty() { "google/gemini-2.5-flash" } else { custom_model };
-            let b = if custom_url.is_empty() { "https://openrouter.ai/api/v1" } else { custom_url };
+            let b = validated_custom_url.as_deref().unwrap_or("https://openrouter.ai/api/v1");
             (format!("{b}/chat/completions"), m.to_string(), false)
         }
         "groq" => {
             let m = if custom_model.is_empty() { "llama-3.3-70b-versatile" } else { custom_model };
-            let b = if custom_url.is_empty() { "https://api.groq.com/openai/v1" } else { custom_url };
+            let b = validated_custom_url.as_deref().unwrap_or("https://api.groq.com/openai/v1");
             (format!("{b}/chat/completions"), m.to_string(), false)
         }
         "deepseek" => {
             let m = if custom_model.is_empty() { "deepseek-chat" } else { custom_model };
-            let b = if custom_url.is_empty() { "https://api.deepseek.com" } else { custom_url };
+            let b = validated_custom_url.as_deref().unwrap_or("https://api.deepseek.com");
             (format!("{b}/chat/completions"), m.to_string(), false)
         }
         "custom" => {
-            if custom_url.is_empty() {
+            let Some(base) = validated_custom_url else {
                 return Ok(Json(serde_json::json!({ "ok": false, "error": "Для Custom-провайдера нужно указать Base URL" })));
-            }
+            };
             let m = if custom_model.is_empty() { "gpt-4o-mini" } else { custom_model };
-            let u = if custom_url.ends_with("/chat/completions") {
-                custom_url.to_string()
+            let u = if base.ends_with("/chat/completions") {
+                base
             } else {
-                format!("{custom_url}/chat/completions")
+                format!("{base}/chat/completions")
             };
             (u, m.to_string(), false)
         }
@@ -926,6 +987,7 @@ async fn ai_proxy_handler(
 
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
     {
         Ok(c) => c,
@@ -3155,6 +3217,27 @@ mod api_helper_tests {
 
         state.remove_session(&sid);
         assert!(!is_authorized(&authorized, &state));
+    }
+
+    #[test]
+    fn validate_ai_base_url_blocks_ssrf_targets() {
+        assert_eq!(
+            validate_ai_base_url("https://api.openai.com/v1/"),
+            Ok("https://api.openai.com/v1".to_string())
+        );
+        for bad in [
+            "http://api.openai.com/v1",
+            "https://localhost:8080/v1",
+            "https://127.0.0.1/v1",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.1/v1",
+            "https://192.168.1.10/v1",
+            "https://[::1]/v1",
+            "https://user:pass@api.openai.com/v1",
+            "file:///etc/passwd",
+        ] {
+            assert!(validate_ai_base_url(bad).is_err(), "expected {bad:?} to be rejected");
+        }
     }
 
     #[tokio::test]
