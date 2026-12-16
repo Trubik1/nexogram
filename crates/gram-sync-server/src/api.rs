@@ -2617,6 +2617,7 @@ async function deleteAccount(id) {
 }
 
 checkAuthAndBoot();
+refreshAlwaysOnline();
 setInterval(refreshHealth, 15000);
 setInterval(pollFakeNotifications, 5000);
 
