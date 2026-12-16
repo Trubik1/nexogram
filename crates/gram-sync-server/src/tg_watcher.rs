@@ -599,7 +599,18 @@ async fn run_watcher_for_account(
                 if always_tick % 35 == 1 {
                     if let Ok(Some(val)) = sched_db.get_kv("always_online").await {
                         if val == "true" {
-                            if let Err(err) = sched_client.invoke(&grammers_tl_types::functions::account::UpdateStatus { offline: false }).await {
+                            let until_ms = sched_db
+                                .get_kv("always_online_until_ms")
+                                .await
+                                .ok()
+                                .flatten()
+                                .and_then(|v| v.parse::<i64>().ok())
+                                .unwrap_or(0);
+                            if until_ms > 0 && chrono::Utc::now().timestamp_millis() >= until_ms {
+                                let _ = sched_db.set_kv("always_online", "false").await;
+                                let _ = sched_db.set_kv("always_online_until_ms", "0").await;
+                                let _ = sched_client.invoke(&grammers_tl_types::functions::account::UpdateStatus { offline: true }).await;
+                            } else if let Err(err) = sched_client.invoke(&grammers_tl_types::functions::account::UpdateStatus { offline: false }).await {
                                 warn!(?err, "always_online UpdateStatus(offline=false) failed");
                             }
                         }
