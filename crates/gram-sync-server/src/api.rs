@@ -1996,6 +1996,7 @@ function showApp(health) {
   document.getElementById('loginView').classList.add('hidden');
   document.getElementById('appView').classList.remove('hidden');
   applyHealth(health);
+  refreshAlwaysOnline();
   loadAllData();
   connectWs();
 }
@@ -2712,13 +2713,18 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   document.addEventListener('error', (e) => {
-    const img = e.target;
-    if (!(img instanceof HTMLImageElement)) return;
-    if (img.classList.contains('avatar-img')) {
-      img.remove();
-    } else if (img.classList.contains('msg-media-img')) {
-      if (img.parentElement) img.parentElement.style.display = 'none';
-      const fb = img.parentElement ? img.parentElement.nextElementSibling : null;
+    const el = e.target;
+    if (el instanceof HTMLImageElement) {
+      if (el.classList.contains('avatar-img')) {
+        el.remove();
+      } else if (el.classList.contains('msg-media-img')) {
+        if (el.parentElement) el.parentElement.style.display = 'none';
+        const fb = el.parentElement ? el.parentElement.nextElementSibling : null;
+        if (fb && fb.classList.contains('msg-fallback')) fb.classList.remove('hidden');
+      }
+    } else if (el instanceof HTMLMediaElement && (el.classList.contains('msg-media-video') || el.classList.contains('msg-media-audio'))) {
+      if (el.parentElement) el.parentElement.style.display = 'none';
+      const fb = el.parentElement ? el.parentElement.nextElementSibling : null;
       if (fb && fb.classList.contains('msg-fallback')) fb.classList.remove('hidden');
     }
   }, true);
