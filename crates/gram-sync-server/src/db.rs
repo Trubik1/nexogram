@@ -201,6 +201,29 @@ impl SyncDb {
         .execute(&self.pool)
         .await?;
 
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS auto_reply_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                target_chat_id INTEGER NOT NULL DEFAULT 0,
+                target_label TEXT NOT NULL DEFAULT '',
+                keywords TEXT NOT NULL DEFAULT '',
+                reply_text TEXT NOT NULL,
+                one_shot INTEGER NOT NULL DEFAULT 1,
+                only_new_chats INTEGER NOT NULL DEFAULT 0,
+                delay_sec INTEGER NOT NULL DEFAULT 4,
+                send_typing INTEGER NOT NULL DEFAULT 1,
+                expires_at_unix INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                triggered_count INTEGER NOT NULL DEFAULT 0,
+                last_triggered_at INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
         Ok(())
     }
 
@@ -745,6 +768,151 @@ impl SyncDb {
             status: status.to_string(),
             observed_at_unix,
         })
+    }
+
+    pub async fn list_auto_reply_rules(&self) -> Result<Vec<AutoReplyRule>> {
+        let rows = sqlx::query(
+            "SELECT id, target_chat_id, target_label, keywords, reply_text, one_shot, only_new_chats, delay_sec, send_typing, expires_at_unix, enabled, triggered_count, last_triggered_at, created_at FROM auto_reply_rules ORDER BY id DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| AutoReplyRule {
+                id: r.get("id"),
+                target_chat_id: r.get("target_chat_id"),
+                target_label: r.get("target_label"),
+                keywords: r.get("keywords"),
+                reply_text: r.get("reply_text"),
+                one_shot: r.get::<i64, _>("one_shot") != 0,
+                only_new_chats: r.get::<i64, _>("only_new_chats") != 0,
+                delay_sec: r.get("delay_sec"),
+                send_typing: r.get::<i64, _>("send_typing") != 0,
+                expires_at_unix: r.get("expires_at_unix"),
+                enabled: r.get::<i64, _>("enabled") != 0,
+                triggered_count: r.get("triggered_count"),
+                last_triggered_at: r.get("last_triggered_at"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    pub async fn get_active_auto_reply_rules(&self, now_unix: i64) -> Result<Vec<AutoReplyRule>> {
+        let _ = sqlx::query(
+            "UPDATE auto_reply_rules SET enabled = 0 WHERE enabled = 1 AND expires_at_unix > 0 AND expires_at_unix <= ?1",
+        )
+        .bind(now_unix)
+        .execute(&self.pool)
+        .await;
+
+        let rows = sqlx::query(
+            "SELECT id, target_chat_id, target_label, keywords, reply_text, one_shot, only_new_chats, delay_sec, send_typing, expires_at_unix, enabled, triggered_count, last_triggered_at, created_at FROM auto_reply_rules WHERE enabled = 1 AND (expires_at_unix = 0 OR expires_at_unix > ?1) ORDER BY id DESC",
+        )
+        .bind(now_unix)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| AutoReplyRule {
+                id: r.get("id"),
+                target_chat_id: r.get("target_chat_id"),
+                target_label: r.get("target_label"),
+                keywords: r.get("keywords"),
+                reply_text: r.get("reply_text"),
+                one_shot: r.get::<i64, _>("one_shot") != 0,
+                only_new_chats: r.get::<i64, _>("only_new_chats") != 0,
+                delay_sec: r.get("delay_sec"),
+                send_typing: r.get::<i64, _>("send_typing") != 0,
+                expires_at_unix: r.get("expires_at_unix"),
+                enabled: r.get::<i64, _>("enabled") != 0,
+                triggered_count: r.get("triggered_count"),
+                last_triggered_at: r.get("last_triggered_at"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    pub async fn create_auto_reply_rule(
+        &self,
+        target_chat_id: i64,
+        target_label: &str,
+        keywords: &str,
+        reply_text: &str,
+        one_shot: bool,
+        only_new_chats: bool,
+        delay_sec: i64,
+        send_typing: bool,
+        expires_at_unix: i64,
+    ) -> Result<i64> {
+        let now = Utc::now().timestamp();
+        let res = sqlx::query(
+            "INSERT INTO auto_reply_rules (target_chat_id, target_label, keywords, reply_text, one_shot, only_new_chats, delay_sec, send_typing, expires_at_unix, enabled, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10)",
+        )
+        .bind(target_chat_id)
+        .bind(target_label)
+        .bind(keywords)
+        .bind(reply_text)
+        .bind(if one_shot { 1 } else { 0 })
+        .bind(if only_new_chats { 1 } else { 0 })
+        .bind(delay_sec.clamp(0, 60))
+        .bind(if send_typing { 1 } else { 0 })
+        .bind(expires_at_unix.max(0))
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.last_insert_rowid())
+    }
+
+    pub async fn toggle_auto_reply_rule(&self, id: i64, enabled: bool) -> Result<bool> {
+        let res = sqlx::query("UPDATE auto_reply_rules SET enabled = ?2 WHERE id = ?1")
+            .bind(id)
+            .bind(if enabled { 1 } else { 0 })
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn delete_auto_reply_rule(&self, id: i64) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM auto_reply_rules WHERE id = ?1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn mark_auto_reply_triggered(&self, id: i64, one_shot: bool, now_unix: i64) -> Result<()> {
+        if one_shot {
+            sqlx::query(
+                "UPDATE auto_reply_rules SET enabled = 0, triggered_count = triggered_count + 1, last_triggered_at = ?2 WHERE id = ?1",
+            )
+            .bind(id)
+            .bind(now_unix)
+            .execute(&self.pool)
+            .await?;
+        } else {
+            sqlx::query(
+                "UPDATE auto_reply_rules SET triggered_count = triggered_count + 1, last_triggered_at = ?2 WHERE id = ?1",
+            )
+            .bind(id)
+            .bind(now_unix)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn has_outgoing_message_in_chat(&self, chat_id: i64, owner_id: i64) -> Result<bool> {
+        if owner_id == 0 {
+            return Ok(false);
+        }
+        let row = sqlx::query(
+            "SELECT 1 FROM cached_messages WHERE chat_id = ?1 AND sender_id = ?2 LIMIT 1",
+        )
+        .bind(chat_id)
+        .bind(owner_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
     }
 
     pub async fn list_user_status_events(
@@ -1402,6 +1570,24 @@ pub struct TrackedUser {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AutoReplyRule {
+    pub id: i64,
+    pub target_chat_id: i64,
+    pub target_label: String,
+    pub keywords: String,
+    pub reply_text: String,
+    pub one_shot: bool,
+    pub only_new_chats: bool,
+    pub delay_sec: i64,
+    pub send_typing: bool,
+    pub expires_at_unix: i64,
+    pub enabled: bool,
+    pub triggered_count: i64,
+    pub last_triggered_at: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct UserStatusEvent {
     pub id: i64,
     pub user_id: i64,
@@ -1460,6 +1646,7 @@ mod tests {
     fn expected_tables() -> Vec<String> {
         [
             "archived_events",
+            "auto_reply_rules",
             "cached_messages",
             "chat_metadata",
             "excluded_chats",
