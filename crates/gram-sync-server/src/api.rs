@@ -1069,6 +1069,8 @@ async fn ai_proxy_handler(
 #[derive(Debug, Deserialize)]
 struct AlwaysOnlineRequest {
     enabled: bool,
+    #[serde(default)]
+    until_ms: i64,
 }
 
 async fn get_always_online_handler(
@@ -1078,7 +1080,7 @@ async fn get_always_online_handler(
     if !is_authorized(&headers, &state) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let enabled = state
+    let mut enabled = state
         .db
         .get_kv("always_online")
         .await
@@ -1086,7 +1088,21 @@ async fn get_always_online_handler(
         .flatten()
         .map(|v| v == "true")
         .unwrap_or(false);
-    Ok(Json(serde_json::json!({ "enabled": enabled })))
+    let mut until_ms = state
+        .db
+        .get_kv("always_online_until_ms")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    if enabled && until_ms > 0 && chrono::Utc::now().timestamp_millis() >= until_ms {
+        enabled = false;
+        until_ms = 0;
+        let _ = state.db.set_kv("always_online", "false").await;
+        let _ = state.db.set_kv("always_online_until_ms", "0").await;
+    }
+    Ok(Json(serde_json::json!({ "enabled": enabled, "until_ms": until_ms })))
 }
 
 async fn set_always_online_handler(
@@ -1097,12 +1113,18 @@ async fn set_always_online_handler(
     if !is_authorized(&headers, &state) {
         return Err(StatusCode::UNAUTHORIZED);
     }
+    let until_ms = if body.enabled { body.until_ms.max(0) } else { 0 };
     state
         .db
         .set_kv("always_online", if body.enabled { "true" } else { "false" })
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(serde_json::json!({ "ok": true, "enabled": body.enabled })))
+    state
+        .db
+        .set_kv("always_online_until_ms", &until_ms.to_string())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": true, "enabled": body.enabled, "until_ms": until_ms })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1637,12 +1659,43 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
     max-width: 340px; max-height: 360px; border-radius: 12px; display: block;
     object-fit: cover; cursor: zoom-in; border: 1px solid rgba(255,255,255,0.10);
   }
-  .lightbox {
-    position: fixed; inset: 0; z-index: 9999; background: rgba(5,7,11,0.88);
-    backdrop-filter: blur(8px); display: flex; align-items: center; justify-content: center;
-    padding: 24px; cursor: zoom-out;
+  .msg-media-video {
+    max-width: 340px; max-height: 360px; border-radius: 12px; display: block;
+    background: #000; border: 1px solid rgba(255,255,255,0.10);
   }
-  .lightbox img { max-width: 92vw; max-height: 92vh; border-radius: 14px; box-shadow: 0 24px 64px rgba(0,0,0,0.6); }
+  .msg-media-audio { width: 280px; max-width: 100%; display: block; margin-top: 2px; }
+  .lightbox {
+    position: fixed; inset: 0; z-index: 9999; background: rgba(5,7,11,0.92);
+    backdrop-filter: blur(10px); display: flex; align-items: center; justify-content: center;
+    padding: 16px; overflow: hidden; touch-action: none;
+  }
+  .lightbox img {
+    max-width: 92vw; max-height: 86vh; border-radius: 12px;
+    box-shadow: 0 24px 64px rgba(0,0,0,0.65);
+    transform-origin: center center; transition: transform .08s ease-out;
+    cursor: grab; user-select: none; -webkit-user-drag: none;
+  }
+  .lightbox img:active { cursor: grabbing; }
+  .lb-controls {
+    position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%);
+    display: flex; align-items: center; gap: 8px; z-index: 10000;
+    background: rgba(20,24,33,0.88); border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 999px; padding: 6px 12px; backdrop-filter: blur(12px);
+  }
+  .lb-btn {
+    border: none; background: rgba(255,255,255,0.08); color: #fff;
+    width: 34px; height: 34px; border-radius: 50%; font-size: 16px; font-weight: 700;
+    cursor: pointer; display: grid; place-items: center;
+  }
+  .lb-btn:hover { background: rgba(255,255,255,0.18); }
+  .lb-pct { font-size: 12px; font-weight: 600; color: var(--muted); min-width: 44px; text-align: center; }
+  .mobile-back {
+    display: none; border: none; background: rgba(255,255,255,0.08); color: #fff;
+    width: 36px; height: 36px; border-radius: 50%; font-size: 18px; cursor: pointer;
+    flex-shrink: 0; align-items: center; justify-content: center;
+  }
+  .online-pill { cursor: pointer; transition: background .2s, border-color .2s; }
+  .online-pill.on { background: rgba(48,209,88,0.16); border-color: rgba(48,209,88,0.45); color: #7ef29d; }
   .panel-full {
     flex: 1; overflow-y: auto; padding: 20px; border-radius: 20px;
     background: var(--glass); backdrop-filter: blur(20px); border: 1px solid var(--border);
@@ -1651,8 +1704,22 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   .mini-card { padding: 14px; border-radius: 16px; background: rgba(255,255,255,0.05); border: 1px solid var(--border); }
   .err { color: #FF6961; font-size: 13px; }
   @media (max-width: 820px) {
-    .workspace { flex-direction: column; }
-    .sidebar { width: 100%; max-height: 42%; }
+    .app { padding: 8px; gap: 8px; }
+    .topbar { padding: 10px 12px; border-radius: 16px; gap: 8px; }
+    .tabs { width: 100%; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px; }
+    .tabs::-webkit-scrollbar { display: none; }
+    .tab { white-space: nowrap; flex-shrink: 0; padding: 7px 12px; font-size: 13px; }
+    .status-row { width: 100%; overflow-x: auto; flex-wrap: nowrap; scrollbar-width: none; }
+    .status-row::-webkit-scrollbar { display: none; }
+    .pill, .btn-ghost { white-space: nowrap; flex-shrink: 0; }
+    .workspace { position: relative; flex-direction: column; min-height: 0; }
+    .sidebar { width: 100%; flex: 1; max-height: none; border-radius: 16px; }
+    .main-pane { display: none; width: 100%; flex: 1; border-radius: 16px; }
+    .workspace.mobile-chat-open .sidebar { display: none; }
+    .workspace.mobile-chat-open .main-pane { display: flex; }
+    .mobile-back { display: inline-flex; }
+    .chat-header { padding: 10px 12px; flex-wrap: wrap; gap: 8px; }
+    .msg-media-img, .msg-media-video { max-width: 100%; max-height: 280px; }
   }
 </style>
 </head>
@@ -1692,6 +1759,7 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       <button class="tab" data-tab="accounts">Аккаунты</button>
     </div>
     <div class="status-row">
+      <span id="btnTopOnline" class="pill online-pill" title="Нажмите для переключения «В сети 24/7»"><span id="topOnlineDot" class="dot"></span><span id="topOnlineLabel">Онлайн: Выкл</span></span>
       <span id="tgAccountPill" class="pill" style="cursor:pointer" title="Нажмите, чтобы управлять аккаунтами"><span id="tgDot" class="dot"></span><span id="tgLabel">Аккаунт: ...</span></span>
       <span id="cntPill" class="pill">0 событий</span>
       <span id="wsPill" class="pill">WS: ...</span>
@@ -1720,6 +1788,7 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
     <div class="main-pane">
       <div id="chatHeader" class="chat-header hidden">
         <div class="chat-header-left">
+          <button id="btnMobileBack" class="mobile-back" type="button" aria-label="Назад">←</button>
           <div id="hdrAvatar" class="avatar"></div>
           <div style="min-width:0">
             <div id="hdrTitle" style="font-size:16px;font-weight:700"></div>
@@ -1754,10 +1823,16 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
 
   <div id="tabSchedule" class="panel-full hidden">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px">
-      <h2 style="margin:0;font-size:18px">Запланированные выходы в онлайн</h2>
-      <div id="btnAlwaysOnline" class="switch-wrap">
-        <div id="alwaysOnSwitch" class="switch"></div>
-        <span id="alwaysOnLabel">Онлайн 24/7: Выкл</span>
+      <h2 style="margin:0;font-size:18px">Онлайн 24/7 и расписание</h2>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <button class="chip" data-online-min="20">20 мин</button>
+        <button class="chip" data-online-min="60">1 час</button>
+        <button class="chip" data-online-min="180">3 часа</button>
+        <button class="chip" data-online-min="300">5 часов</button>
+        <div id="btnAlwaysOnline" class="switch-wrap">
+          <div id="alwaysOnSwitch" class="switch"></div>
+          <span id="alwaysOnLabel">Онлайн 24/7: Выкл</span>
+        </div>
       </div>
     </div>
     <div id="scheduleBody" class="grid-cards"></div>
@@ -1814,7 +1889,16 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   </div>
 </div>
 
-<div id="lightbox" class="lightbox hidden"><img id="lightboxImg" src="" alt=""></div>
+<div id="lightbox" class="lightbox hidden">
+  <img id="lightboxImg" src="" alt="">
+  <div class="lb-controls" id="lbControls">
+    <button type="button" class="lb-btn" id="lbZoomOut" aria-label="Уменьшить">−</button>
+    <span class="lb-pct" id="lbPct">100%</span>
+    <button type="button" class="lb-btn" id="lbZoomIn" aria-label="Увеличить">+</button>
+    <button type="button" class="lb-btn" id="lbZoomReset" aria-label="Сброс">1:1</button>
+    <button type="button" class="lb-btn" id="lbClose" aria-label="Закрыть">✕</button>
+  </div>
+</div>
 <script src="/app.js"></script>
 </body>
 </html>"##;
@@ -2050,8 +2134,15 @@ function renderChats() {
 
 async function selectChat(id) {
   selectedChatId = id;
+  const wsEl = document.getElementById('tabDeleted');
+  if (wsEl) wsEl.classList.add('mobile-chat-open');
   renderChats();
   await loadChatEvents(id);
+}
+
+function mobileBackToList() {
+  const wsEl = document.getElementById('tabDeleted');
+  if (wsEl) wsEl.classList.remove('mobile-chat-open');
 }
 
 function renderFeed() {
@@ -2101,14 +2192,30 @@ function renderFeed() {
     const senderBadge = `<span class="sender-pill ${isMe ? 'me' : ''}">${esc(senderName)}</span>`;
     const tag = isDel ? '<span class="tag-del">УДАЛЕНО</span>' : '<span class="tag-edit">ИЗМЕНЕНО</span>';
     const mediaKind = e.vault_media ? e.vault_media.media_kind : '';
-    const media = e.vault_media ? ` · 📎 ${esc(mediaKind)}` : '';
+    const mediaName = e.vault_media && e.vault_media.file_name ? e.vault_media.file_name : '';
+    const mediaLabelMap = {
+      photo: 'Фото', sticker: 'Стикер', image: 'Изображение',
+      video: 'Видео', video_note: 'Видеокружок', gif: 'GIF',
+      voice: 'Голосовое сообщение', audio: 'Аудио', document: 'Файл'
+    };
+    const mediaKindLabel = mediaLabelMap[mediaKind] || (mediaKind || 'Медиафайл');
+    const media = e.vault_media ? ` · 📎 ${esc(mediaKindLabel)}` : '';
     const hasText = Boolean((e.text && e.text.length) || (e.new_text && e.new_text.length));
-    const isVisualMedia = mediaKind === 'photo' || mediaKind === 'sticker' || mediaKind === 'image' || !hasText;
-    const mediaHtml = isVisualMedia
-      ? `<div class="msg-media"><img class="msg-media-img" src="/api/v1/media/${e.chat_id}/${e.message_id}" loading="lazy" alt="" data-lightbox="1" /></div>`
-      : '';
+    const mediaUrl = `/api/v1/media/${e.chat_id}/${e.message_id}`;
+    const isPhoto = mediaKind === 'photo' || mediaKind === 'sticker' || mediaKind === 'image';
+    const isVideo = mediaKind === 'video' || mediaKind === 'video_note' || mediaKind === 'gif';
+    const isAudio = mediaKind === 'voice' || mediaKind === 'audio';
+    let mediaHtml = '';
+    if (e.vault_media && isVideo) {
+      mediaHtml = `<div class="msg-media"><video class="msg-media-video" controls preload="metadata" src="${mediaUrl}"></video></div>`;
+    } else if (e.vault_media && isAudio) {
+      mediaHtml = `<div class="msg-media"><audio class="msg-media-audio" controls preload="metadata" src="${mediaUrl}"></audio></div>`;
+    } else if (isPhoto || !hasText) {
+      mediaHtml = `<div class="msg-media"><img class="msg-media-img" src="${mediaUrl}" loading="lazy" alt="" data-lightbox="1" /></div>`;
+    }
+    const fallbackLabel = mediaName ? `${mediaKindLabel}: ${mediaName}` : `${mediaKindLabel} (не сохранено в кэше)`;
     const fallbackHtml = !hasText
-      ? `<div class="msg-body msg-fallback ${isVisualMedia ? 'hidden' : ''}" style="color:var(--muted)">📎 Медиафайл</div>`
+      ? `<div class="msg-body msg-fallback ${(isPhoto || isVideo || isAudio || !hasText) ? 'hidden' : ''}" style="color:var(--muted)">📎 ${esc(fallbackLabel)}</div>`
       : '';
     const body = e.new_text
       ? `<div class="msg-old">${esc(e.text)}</div><div class="msg-body">${esc(e.new_text)}</div>`
@@ -2120,11 +2227,25 @@ function renderFeed() {
   }).join('');
 }
 
+let lbScale = 1, lbX = 0, lbY = 0, lbDrag = false, lbStartX = 0, lbStartY = 0, lbPinchDist = 0;
+function applyLbTransform() {
+  const img = document.getElementById('lightboxImg');
+  const pct = document.getElementById('lbPct');
+  if (img) img.style.transform = `translate(${lbX}px, ${lbY}px) scale(${lbScale})`;
+  if (pct) pct.textContent = Math.round(lbScale * 100) + '%';
+}
+function setLbScale(next) {
+  lbScale = Math.max(0.5, Math.min(6, next));
+  if (lbScale <= 1) { lbX = 0; lbY = 0; }
+  applyLbTransform();
+}
 function openLightbox(src) {
   const lb = document.getElementById('lightbox');
   const img = document.getElementById('lightboxImg');
   if (!lb || !img) return;
+  lbScale = 1; lbX = 0; lbY = 0;
   img.src = src;
+  applyLbTransform();
   lb.classList.remove('hidden');
 }
 
@@ -2247,31 +2368,59 @@ async function addTracked() {
 }
 
 let alwaysOnlineState = false;
-async function loadSchedule() {
-  const [sr, ar] = await Promise.all([
-    fetch('/api/v1/schedule-online', { credentials: 'same-origin' }),
-    fetch('/api/v1/always-online', { credentials: 'same-origin' })
-  ]);
-  if (ar.ok) {
-    const ad = await ar.json();
-    alwaysOnlineState = Boolean(ad.enabled);
-    document.getElementById('alwaysOnSwitch').classList.toggle('on', alwaysOnlineState);
-    document.getElementById('alwaysOnLabel').textContent = alwaysOnlineState ? 'Онлайн 24/7: Вкл' : 'Онлайн 24/7: Выкл';
+let alwaysOnlineUntilMs = 0;
+function updateAlwaysOnlineUi() {
+  const sw = document.getElementById('alwaysOnSwitch');
+  const lbl = document.getElementById('alwaysOnLabel');
+  const topPill = document.getElementById('btnTopOnline');
+  const topDot = document.getElementById('topOnlineDot');
+  const topLbl = document.getElementById('topOnlineLabel');
+  let suffix = alwaysOnlineState ? 'Вкл' : 'Выкл';
+  if (alwaysOnlineState && alwaysOnlineUntilMs > Date.now()) {
+    const mins = Math.max(1, Math.ceil((alwaysOnlineUntilMs - Date.now()) / 60000));
+    const h = Math.floor(mins / 60), m = mins % 60;
+    suffix = h > 0 ? `ещё ${h}ч ${m}м` : `ещё ${m}м`;
   }
+  if (sw) sw.classList.toggle('on', alwaysOnlineState);
+  if (lbl) lbl.textContent = `Онлайн 24/7: ${suffix}`;
+  if (topPill) topPill.classList.toggle('on', alwaysOnlineState);
+  if (topDot) topDot.classList.toggle('on', alwaysOnlineState);
+  if (topLbl) topLbl.textContent = `Онлайн: ${suffix}`;
+}
+async function refreshAlwaysOnline() {
+  try {
+    const ar = await fetch('/api/v1/always-online', { credentials: 'same-origin' });
+    if (ar.ok) {
+      const ad = await ar.json();
+      alwaysOnlineState = Boolean(ad.enabled);
+      alwaysOnlineUntilMs = Number(ad.until_ms || 0);
+      updateAlwaysOnlineUi();
+    }
+  } catch {}
+}
+async function loadSchedule() {
+  const [sr] = await Promise.all([
+    fetch('/api/v1/schedule-online', { credentials: 'same-origin' }),
+    refreshAlwaysOnline()
+  ]);
   if (!sr.ok) return;
   const tasks = await sr.json();
   const body = document.getElementById('scheduleBody');
   body.innerHTML = (tasks || []).map(t => `<div class="mini-card"><b>${esc(t.label || 'Онлайн')}</b> · ${t.duration_sec} сек<div style="font-size:12px;color:var(--muted)">${new Date(t.execute_at_unix * 1000).toLocaleString()} · ${esc(t.status)}</div></div>`).join('') || '<div style="color:var(--muted)">Нет запланированных задач</div>';
 }
 
-async function toggleAlwaysOnline() {
-  const next = !alwaysOnlineState;
+async function setAlwaysOnline(enabled, minutes = 0) {
+  const until_ms = enabled && minutes > 0 ? Date.now() + minutes * 60000 : 0;
   const r = await fetch('/api/v1/always-online', {
     method: 'POST', credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ enabled: next })
+    body: JSON.stringify({ enabled, until_ms })
   });
-  if (r.ok) loadSchedule();
+  if (r.ok) refreshAlwaysOnline();
+}
+
+async function toggleAlwaysOnline() {
+  await setAlwaysOnline(!alwaysOnlineState, 0);
 }
 
 let fakeAvatarDataUrl = '';
@@ -2503,9 +2652,52 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('btnAccCode').addEventListener('click', verifyAccountCode);
   document.getElementById('btnAccPass').addEventListener('click', verifyAccountPass);
   document.getElementById('btnAccImport').addEventListener('click', importAccountSession);
-  document.getElementById('lightbox').addEventListener('click', closeLightbox);
+  document.getElementById('btnMobileBack').addEventListener('click', mobileBackToList);
+  document.getElementById('btnTopOnline').addEventListener('click', toggleAlwaysOnline);
+  setInterval(refreshAlwaysOnline, 15000);
+
+  const lbEl = document.getElementById('lightbox');
+  const lbImg = document.getElementById('lightboxImg');
+  lbEl.addEventListener('click', (e) => {
+    if (e.target === lbEl) closeLightbox();
+  });
+  document.getElementById('lbClose').addEventListener('click', closeLightbox);
+  document.getElementById('lbZoomIn').addEventListener('click', () => setLbScale(lbScale * 1.35));
+  document.getElementById('lbZoomOut').addEventListener('click', () => setLbScale(lbScale / 1.35));
+  document.getElementById('lbZoomReset').addEventListener('click', () => { lbScale = 1; lbX = 0; lbY = 0; applyLbTransform(); });
+  lbEl.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    setLbScale(lbScale * (e.deltaY < 0 ? 1.18 : 0.85));
+  }, { passive: false });
+  lbImg.addEventListener('pointerdown', (e) => {
+    if (lbScale <= 1) return;
+    lbDrag = true; lbStartX = e.clientX - lbX; lbStartY = e.clientY - lbY;
+    lbImg.setPointerCapture(e.pointerId);
+  });
+  lbImg.addEventListener('pointermove', (e) => {
+    if (!lbDrag) return;
+    lbX = e.clientX - lbStartX; lbY = e.clientY - lbStartY;
+    applyLbTransform();
+  });
+  lbImg.addEventListener('pointerup', () => { lbDrag = false; });
+  lbImg.addEventListener('pointercancel', () => { lbDrag = false; });
+  lbEl.addEventListener('touchstart', (e) => {
+    if (e.touches.length === 2) {
+      lbPinchDist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+    }
+  }, { passive: true });
+  lbEl.addEventListener('touchmove', (e) => {
+    if (e.touches.length === 2 && lbPinchDist > 0) {
+      e.preventDefault();
+      const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+      setLbScale(lbScale * (d / lbPinchDist));
+      lbPinchDist = d;
+    }
+  }, { passive: false });
 
   document.addEventListener('click', (e) => {
+    const om = e.target.closest('[data-online-min]');
+    if (om) { setAlwaysOnline(true, Number(om.dataset.onlineMin)); return; }
     const chk = e.target.closest('[data-bulk-check]');
     if (chk) { toggleBulkItem(Number(chk.dataset.bulkCheck), e); return; }
     const chatEl = e.target.closest('[data-select-chat]');
