@@ -539,7 +539,9 @@ async fn run_watcher_for_account(
             return Ok(());
         }
 
+        let mut self_user_id: i64 = 0;
         if let Ok(me) = client.get_me().await {
+            self_user_id = me.id();
             let acc_label = format_account_label(&me);
             let username = me.username().unwrap_or("");
             let full_name = me.full_name();
@@ -596,7 +598,7 @@ async fn run_watcher_for_account(
             loop {
                 tick.tick().await;
                 always_tick += 1;
-                if always_tick % 15 == 1 {
+                if always_tick % 10 == 1 {
                     if let Ok(Some(val)) = sched_db.get_kv("always_online").await {
                         if val == "true" {
                             let until_ms = sched_db
@@ -719,6 +721,25 @@ async fn run_watcher_for_account(
                     }
                 }
                 Ok(Update::Raw(grammers_tl_types::enums::Update::UserStatus(u))) => {
+                    if self_user_id != 0
+                        && u.user_id == self_user_id
+                        && matches!(u.status, grammers_tl_types::enums::UserStatus::Offline(_))
+                    {
+                        if let Ok(Some(val)) = db.get_kv("always_online").await {
+                            if val == "true" {
+                                let until_ms = db
+                                    .get_kv("always_online_until_ms")
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|v| v.parse::<i64>().ok())
+                                    .unwrap_or(0);
+                                if until_ms == 0 || chrono::Utc::now().timestamp_millis() < until_ms {
+                                    let _ = client.invoke(&grammers_tl_types::functions::account::UpdateStatus { offline: false }).await;
+                                }
+                            }
+                        }
+                    }
                     if db.is_user_tracked(u.user_id).await.unwrap_or(false) {
                         let status_str = match u.status {
                             grammers_tl_types::enums::UserStatus::Online(_) => "online",
