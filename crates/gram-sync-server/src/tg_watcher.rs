@@ -596,7 +596,7 @@ async fn run_watcher_for_account(
             loop {
                 tick.tick().await;
                 always_tick += 1;
-                if always_tick % 35 == 1 {
+                if always_tick % 15 == 1 {
                     if let Ok(Some(val)) = sched_db.get_kv("always_online").await {
                         if val == "true" {
                             let until_ms = sched_db
