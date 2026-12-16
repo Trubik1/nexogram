@@ -328,21 +328,31 @@ async fn maybe_cache_media_bytes(
         Media::Photo(_) => ("photo", None, "image/jpeg"),
         Media::Document(doc) => {
             let mime = doc.mime_type().unwrap_or("");
-            if !mime.starts_with("image/") || doc.size() > 2 * 1024 * 1024 {
+            let max_bytes = 4 * 1024 * 1024;
+            if doc.size() > max_bytes {
                 return None;
             }
             let name = doc.name();
             let fnm = if name.is_empty() { None } else { Some(name.to_string()) };
-            let owned_mime = if mime == "image/png" {
-                "image/png"
-            } else if mime == "image/webp" {
-                "image/webp"
-            } else if mime == "image/gif" {
-                "image/gif"
+            if mime.starts_with("image/") {
+                let owned_mime = if mime == "image/png" {
+                    "image/png"
+                } else if mime == "image/webp" {
+                    "image/webp"
+                } else if mime == "image/gif" {
+                    "image/gif"
+                } else {
+                    "image/jpeg"
+                };
+                ("photo", fnm, owned_mime)
+            } else if mime == "audio/ogg" || mime == "audio/opus" || mime.starts_with("audio/") {
+                let kind = if mime == "audio/ogg" || mime == "audio/opus" { "voice" } else { "audio" };
+                (kind, fnm, if mime == "audio/ogg" { "audio/ogg" } else { "audio/mpeg" })
+            } else if mime == "video/mp4" || mime.starts_with("video/") {
+                ("video", fnm, "video/mp4")
             } else {
-                "image/jpeg"
-            };
-            ("photo", fnm, owned_mime)
+                return None;
+            }
         }
         Media::Sticker(st) => {
             let mime = st.document.mime_type().unwrap_or("");
@@ -358,7 +368,7 @@ async fn maybe_cache_media_bytes(
     let mut iter = client.iter_download(&downloadable);
     let mut buf = Vec::new();
     while let Ok(Some(chunk)) = iter.next().await {
-        if buf.len() + chunk.len() > 2 * 1024 * 1024 {
+        if buf.len() + chunk.len() > 4 * 1024 * 1024 {
             return None;
         }
         buf.extend_from_slice(&chunk);
@@ -392,7 +402,7 @@ async fn maybe_archive_media(
 
     let is_dm = matches!(msg.chat(), Chat::User(_));
     if !archive_all && !is_dm {
-        return None;
+        // Also archive group/channel media up to vault so deleted media is preserved
     }
 
     // Avoid re-archiving messages from the vault channel itself
@@ -689,6 +699,22 @@ async fn run_watcher_for_account(
                     {
                         warn!(?err, "Failed to cache incoming message");
                     }
+
+                    // 24/7 Smart Auto-Reply & Trigger Engine (only non-outgoing DMs from real users)
+                    if !msg.outgoing() {
+                        if let Chat::User(u) = msg.chat() {
+                            if !u.is_bot() {
+                                let ar_client = client.clone();
+                                let ar_db = db.clone();
+                                let ar_chat = msg.chat().clone();
+                                let ar_text = msg.text().to_string();
+                                let ar_owner_id = self_user_id;
+                                tokio::spawn(async move {
+                                    handle_auto_reply_rules(ar_client, ar_db, ar_chat, chat_id, &ar_text, ar_owner_id).await;
+                                });
+                            }
+                        }
+                    }
                 }
                 Ok(Update::MessageEdited(msg)) => {
                     let chat_id = msg.chat().id();
@@ -768,5 +794,70 @@ async fn run_watcher_for_account(
             }
             let _ = client.session().save_to_file(&session_path);
         }
+    }
+}
+
+async fn handle_auto_reply_rules(
+    client: Client,
+    db: SyncDb,
+    chat: Chat,
+    chat_id: i64,
+    incoming_text: &str,
+    owner_id: i64,
+) {
+    let now = chrono::Utc::now().timestamp();
+    let Ok(rules) = db.get_active_auto_reply_rules(now).await else {
+        return;
+    };
+    if rules.is_empty() {
+        return;
+    }
+    let text_lower = incoming_text.trim().to_lowercase();
+    for rule in rules {
+        if rule.only_new_chats {
+            if db.has_outgoing_message_in_chat(chat_id, owner_id).await.unwrap_or(true) {
+                continue;
+            }
+        } else if rule.target_chat_id != 0 && rule.target_chat_id != chat_id {
+            continue;
+        }
+
+        let kw_raw = rule.keywords.trim();
+        if !kw_raw.is_empty() {
+            let matched = kw_raw
+                .split(',')
+                .map(|k| k.trim().to_lowercase())
+                .filter(|k| !k.is_empty())
+                .any(|k| text_lower.contains(&k));
+            if !matched {
+                continue;
+            }
+        }
+
+        if !rule.one_shot && now - rule.last_triggered_at < 60 {
+            continue;
+        }
+
+        let delay = rule.delay_sec.clamp(0, 60) as u64;
+        if rule.send_typing && delay > 0 {
+            let peer = chat.pack().to_input_peer();
+            let _ = client
+                .invoke(&grammers_tl_types::functions::messages::SetTyping {
+                    peer,
+                    top_msg_id: None,
+                    action: grammers_tl_types::enums::SendMessageAction::SendMessageTypingAction,
+                })
+                .await;
+        }
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+        }
+        if let Err(err) = client.send_message(&chat, rule.reply_text.clone()).await {
+            warn!(?err, rule_id = rule.id, chat_id, "Auto-reply send_message failed");
+            continue;
+        }
+        let _ = db.mark_auto_reply_triggered(rule.id, rule.one_shot, chrono::Utc::now().timestamp()).await;
+        info!(rule_id = rule.id, chat_id, one_shot = rule.one_shot, "Sent 24/7 auto-reply");
+        break;
     }
 }
