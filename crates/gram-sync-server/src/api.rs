@@ -278,6 +278,12 @@ pub fn build_router(state: AppState) -> Router {
                 .post(track_user_handler)
                 .delete(untrack_user_handler),
         )
+        .route(
+            "/api/v1/auto-replies",
+            get(list_auto_replies_handler).post(create_auto_reply_handler),
+        )
+        .route("/api/v1/auto-replies/:id/toggle", post(toggle_auto_reply_handler))
+        .route("/api/v1/auto-replies/:id", axum::routing::delete(delete_auto_reply_handler))
         .route("/ws/v1/stream", get(ws_handler))
         .route("/ws/v1/status-stream", get(ws_status_handler))
         .route("/api/v1/app/version", get(app_version_handler))
@@ -1408,6 +1414,116 @@ async fn untrack_user_handler(
     Ok(Json(serde_json::json!({ "ok": ok })))
 }
 
+#[derive(Debug, Deserialize)]
+struct CreateAutoReplyRequest {
+    #[serde(default)]
+    target_chat_id: i64,
+    #[serde(default)]
+    target_label: String,
+    #[serde(default)]
+    keywords: String,
+    reply_text: String,
+    #[serde(default = "default_true")]
+    one_shot: bool,
+    #[serde(default)]
+    only_new_chats: bool,
+    #[serde(default = "default_delay")]
+    delay_sec: i64,
+    #[serde(default = "default_true")]
+    send_typing: bool,
+    #[serde(default)]
+    ttl_hours: i64,
+}
+
+fn default_delay() -> i64 { 4 }
+
+#[derive(Debug, Deserialize)]
+struct ToggleAutoReplyRequest {
+    enabled: bool,
+}
+
+async fn list_auto_replies_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let rules = state
+        .db
+        .list_auto_reply_rules()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "rules": rules })))
+}
+
+async fn create_auto_reply_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateAutoReplyRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if req.reply_text.trim().is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let expires_at = if req.ttl_hours > 0 {
+        chrono::Utc::now().timestamp() + req.ttl_hours * 3600
+    } else {
+        0
+    };
+    let id = state
+        .db
+        .create_auto_reply_rule(
+            req.target_chat_id,
+            req.target_label.trim(),
+            req.keywords.trim(),
+            req.reply_text.trim(),
+            req.one_shot,
+            req.only_new_chats,
+            req.delay_sec,
+            req.send_typing,
+            expires_at,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": true, "id": id })))
+}
+
+async fn toggle_auto_reply_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<ToggleAutoReplyRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let ok = state
+        .db
+        .toggle_auto_reply_rule(id, req.enabled)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": ok })))
+}
+
+async fn delete_auto_reply_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_authorized(&headers, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let ok = state
+        .db
+        .delete_auto_reply_rule(id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": ok })))
+}
+
 async fn ws_status_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1755,6 +1871,7 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       <button class="tab active" data-tab="deleted">Удалёнки</button>
       <button class="tab" data-tab="tracker">Трекер онлайна</button>
       <button class="tab" data-tab="schedule">Расписание</button>
+      <button class="tab" data-tab="autoreply">Автоответы</button>
       <button class="tab" data-tab="notify">Уведомления</button>
       <button class="tab" data-tab="accounts">Аккаунты</button>
     </div>
@@ -1836,6 +1953,32 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       </div>
     </div>
     <div id="scheduleBody" class="grid-cards"></div>
+  </div>
+
+  <div id="tabAutoReply" class="panel-full hidden">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px">
+      <h2 style="margin:0;font-size:18px">Временные автоответы и триггеры (24/7 Cloud)</h2>
+      <button id="btnRefreshAutoReply" class="btn-ghost">Обновить</button>
+    </div>
+    <div class="mini-card" style="display:flex;flex-direction:column;gap:10px;max-width:620px">
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <select id="arChatSelect" class="input" style="flex:1;min-width:200px"><option value="0">Любой / новый чат</option></select>
+        <select id="arTtl" class="input" style="width:150px">
+          <option value="12">На 12 часов</option>
+          <option value="24" selected>На 24 часа</option>
+          <option value="0">Без срока</option>
+        </select>
+      </div>
+      <input id="arKeywords" class="input" placeholder="Ключевые слова через запятую (пусто = на любое сообщение)">
+      <input id="arReplyText" class="input" placeholder="Текст ответа (напр. И тебе сладких снов ❤️)">
+      <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:13px">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input id="arOneShot" type="checkbox" checked> Одноразовый (1 раз и выкл)</label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input id="arOnlyNew" type="checkbox"> Только новые чаты</label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input id="arTyping" type="checkbox" checked> Печатает... (4 сек)</label>
+      </div>
+      <button id="btnCreateAutoReply" class="btn" style="align-self:flex-start">Создать триггер</button>
+    </div>
+    <div id="autoReplyBody" class="grid-cards"></div>
   </div>
 
   <div id="tabNotify" class="panel-full hidden">
@@ -2338,12 +2481,69 @@ function switchTab(name, btn) {
   document.getElementById('tabDeleted').classList.toggle('hidden', name !== 'deleted');
   document.getElementById('tabTracker').classList.toggle('hidden', name !== 'tracker');
   document.getElementById('tabSchedule').classList.toggle('hidden', name !== 'schedule');
+  document.getElementById('tabAutoReply').classList.toggle('hidden', name !== 'autoreply');
   document.getElementById('tabNotify').classList.toggle('hidden', name !== 'notify');
   document.getElementById('tabAccounts').classList.toggle('hidden', name !== 'accounts');
   if (name === 'tracker') loadTracker();
   if (name === 'schedule') loadSchedule();
+  if (name === 'autoreply') loadAutoReplies();
   if (name === 'notify') loadFakeNotifications();
   if (name === 'accounts') loadAccounts();
+}
+
+async function loadAutoReplies() {
+  const sel = document.getElementById('arChatSelect');
+  if (sel && chats && chats.length) {
+    const prev = sel.value;
+    sel.innerHTML = '<option value="0">Любой / новый чат</option>' +
+      chats.filter(c => c.chat_id > 0).map(c => `<option value="${c.chat_id}">${esc(c.title || ('ID ' + c.chat_id))}</option>`).join('');
+    if (prev) sel.value = prev;
+  }
+  const r = await fetch('/api/v1/auto-replies', { credentials: 'same-origin' });
+  if (!r.ok) return;
+  const d = await r.json();
+  const body = document.getElementById('autoReplyBody');
+  const rules = d.rules || [];
+  body.innerHTML = rules.map(rule => {
+    const target = rule.only_new_chats ? 'Только новые чаты' : (rule.target_label || (rule.target_chat_id ? ('ID ' + rule.target_chat_id) : 'Любой чат'));
+    const kw = rule.keywords ? `Ключи: ${esc(rule.keywords)}` : 'Любое сообщение';
+    const exp = rule.expires_at_unix > 0 ? `до ${new Date(rule.expires_at_unix * 1000).toLocaleString('ru-RU')}` : 'без срока';
+    const statusBadge = rule.enabled ? '<span style="color:#7ef29d;font-weight:700">Активно</span>' : '<span style="color:var(--muted)">Выкл</span>';
+    return `<div class="mini-card" style="display:flex;flex-direction:column;gap:6px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+        <b>${esc(target)}</b>${statusBadge}
+      </div>
+      <div style="font-size:12px;color:var(--muted)">${kw} · ${rule.one_shot ? 'Одноразовый' : 'Повтор'} · ${exp}</div>
+      <div style="font-size:14px">${esc(rule.reply_text)}</div>
+      <div style="display:flex;gap:8px;margin-top:4px">
+        <button class="btn-ghost" data-toggle-ar="${rule.id}" data-next="${!rule.enabled}">${rule.enabled ? 'Выключить' : 'Включить'}</button>
+        <button class="btn-danger" data-del-ar="${rule.id}">Удалить</button>
+      </div>
+    </div>`;
+  }).join('') || '<div style="color:var(--muted)">Нет правил автоответа</div>';
+}
+
+async function createAutoReply() {
+  const sel = document.getElementById('arChatSelect');
+  const target_chat_id = Number(sel.value || 0);
+  const target_label = sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].text : '';
+  const keywords = document.getElementById('arKeywords').value.trim();
+  const reply_text = document.getElementById('arReplyText').value.trim();
+  const one_shot = document.getElementById('arOneShot').checked;
+  const only_new_chats = document.getElementById('arOnlyNew').checked;
+  const send_typing = document.getElementById('arTyping').checked;
+  const ttl_hours = Number(document.getElementById('arTtl').value || 0);
+  if (!reply_text) { alert('Введите текст ответа'); return; }
+  const r = await fetch('/api/v1/auto-replies', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target_chat_id, target_label, keywords, reply_text, one_shot, only_new_chats, delay_sec: 4, send_typing, ttl_hours })
+  });
+  if (r.ok) {
+    document.getElementById('arKeywords').value = '';
+    document.getElementById('arReplyText').value = '';
+    loadAutoReplies();
+  }
 }
 
 async function loadTracker() {
@@ -2656,6 +2856,8 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('btnAccImport').addEventListener('click', importAccountSession);
   document.getElementById('btnMobileBack').addEventListener('click', mobileBackToList);
   document.getElementById('btnTopOnline').addEventListener('click', toggleAlwaysOnline);
+  document.getElementById('btnCreateAutoReply').addEventListener('click', createAutoReply);
+  document.getElementById('btnRefreshAutoReply').addEventListener('click', loadAutoReplies);
   setInterval(refreshAlwaysOnline, 15000);
 
   const lbEl = document.getElementById('lightbox');
@@ -2710,6 +2912,20 @@ document.addEventListener('DOMContentLoaded', () => {
     if (dn) { deleteFakeNotification(Number(dn.dataset.delNotify)); return; }
     const da = e.target.closest('[data-del-account]');
     if (da) { deleteAccount(Number(da.dataset.delAccount)); return; }
+    const tar = e.target.closest('[data-toggle-ar]');
+    if (tar) {
+      fetch(`/api/v1/auto-replies/${Number(tar.dataset.toggleAr)}/toggle`, {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: tar.dataset.next === 'true' })
+      }).then(loadAutoReplies);
+      return;
+    }
+    const dar = e.target.closest('[data-del-ar]');
+    if (dar) {
+      fetch(`/api/v1/auto-replies/${Number(dar.dataset.delAr)}`, { method: 'DELETE', credentials: 'same-origin' }).then(loadAutoReplies);
+      return;
+    }
   });
 
   document.addEventListener('error', (e) => {
