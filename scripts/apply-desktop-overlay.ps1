@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $OverlayDir = Join-Path $Root "desktop-overlay"
-$TargetDesktop = Join-Path $Root $DesktopDir
+$TargetDesktop = if ([System.IO.Path]::IsPathRooted($DesktopDir)) { $DesktopDir } else { Join-Path $Root $DesktopDir }
 
 Write-Host "Applying Nexogram overlay to $TargetDesktop..." -ForegroundColor Cyan
 
@@ -33,6 +33,7 @@ if (Test-Path $CmakeFile) {
     $c = Get-Content $CmakeFile -Raw
     if ($c -notmatch "gram_sync_bridge\.cpp") {
         $c = $c -replace "ayu/ayu_worker\.cpp", "ayu/ayu_worker.cpp`n        ayu/features/gram_sync/gram_sync_bridge.cpp`n        ayu/features/gram_sync/gram_sync_bridge.h"
+        $c += "`ntarget_link_libraries(Telegram PRIVATE `${CMAKE_CURRENT_SOURCE_DIR}/SourceFiles/ayu/features/gram_sync/gram_core.dll.lib)"
         Set-Content -Path $CmakeFile -Value $c -Encoding UTF8 -NoNewline
         Write-Host "Registered gram_sync_bridge in CMakeLists.txt." -ForegroundColor Green
     }
@@ -56,9 +57,9 @@ if (Test-Path $SettingsH) {
 	[[nodiscard]] int64 cloudSyncLastSeq() const { return _cloudSyncLastSeq.current(); }
 	void setCloudSyncLastSeq(int64 val);
 
-	friend void to_json
+	friend void to_json(nlohmann::json &j, const AyuSettings &s);
 "@
-        $h = $h -replace "\tfriend void to_json", $getters
+        $h = $h -replace "\tfriend void to_json\(nlohmann::json &j, const AyuSettings &s\);", $getters
 
         $fields = @"
 	rpl::variable<bool> _cloudSyncEnabled = true;
@@ -242,9 +243,6 @@ void ShowCloudSyncInputBox(
 				st::defaultInputField,
 				rpl::single(placeholder),
 				initialValue));
-			if (isSecret) {
-				field->setEchoMode(QLineEdit::Password);
-			}
 			box->addButton(tr::lng_settings_save(), [=] {
 				onSave(field->getLastText().trimmed());
 				box->closeBox();
