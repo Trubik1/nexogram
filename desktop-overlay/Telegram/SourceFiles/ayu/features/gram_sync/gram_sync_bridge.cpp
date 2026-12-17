@@ -526,4 +526,49 @@ bool SyncBridge::setChatExcluded(int64_t chatId, bool excluded, bool purge) cons
     return !parsed.is_discarded() && parsed.value("ok", false);
 }
 
+bool SyncBridge::getAlwaysOnline() const {
+    if (!_client) return false;
+    char *raw = gram_core_get_always_online_json(_client);
+    if (!raw) return false;
+    const auto parsed = nlohmann::json::parse(raw, nullptr, false);
+    gram_core_free_string(raw);
+    return !parsed.is_discarded() && parsed.value("enabled", false);
+}
+
+bool SyncBridge::setAlwaysOnline(bool enabled) const {
+    if (!_client) return false;
+    char *raw = gram_core_set_always_online_json(_client, enabled);
+    if (!raw) return false;
+    const auto parsed = nlohmann::json::parse(raw, nullptr, false);
+    gram_core_free_string(raw);
+    return !parsed.is_discarded() && parsed.value("ok", false);
+}
+
+std::string SyncBridge::listFakeNotificationsJson() const {
+    if (!_client) return R"({"items":[]})";
+    char *raw = gram_core_list_fake_notifications_json(_client);
+    if (!raw) return R"({"items":[]})";
+    std::string out(raw);
+    gram_core_free_string(raw);
+    return out;
+}
+
+bool SyncBridge::createFakeNotification(const std::string &payloadJson) const {
+    if (!_client) return false;
+    char *raw = gram_core_create_fake_notification_json(_client, payloadJson.c_str());
+    if (!raw) return false;
+    const auto parsed = nlohmann::json::parse(raw, nullptr, false);
+    gram_core_free_string(raw);
+    return !parsed.is_discarded() && parsed.value("ok", false);
+}
+
+bool SyncBridge::ackFakeNotification(int64_t id, const std::string &target) const {
+    if (!_client) return false;
+    char *raw = gram_core_ack_fake_notification_json(_client, id, target.c_str());
+    if (!raw) return false;
+    const auto parsed = nlohmann::json::parse(raw, nullptr, false);
+    gram_core_free_string(raw);
+    return !parsed.is_discarded() && parsed.value("ok", false);
+}
+
 } // namespace Ayu::GramSync
