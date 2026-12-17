@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Nexogram — Анимации удаления сообщений</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --surface: #141923;
+    --surface-2: #1c2331;
+    --border: rgba(255, 255, 255, 0.08);
+    --text: #f1f5f9;
+    --muted: #8b9bb4;
+    --accent: #38bdf8;
+    --msg-in: #1e2636;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(ellipse at top, #151d2e 0%, var(--bg) 65%);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    min-height: 100vh;
+    padding: 24px 18px 56px;
+  }
+  .wrap {
+    max-width: 1120px;
+    margin: 0 auto;
+  }
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    margin-bottom: 22px;
+  }
+  .title-block h1 {
+    font-size: 21px;
+    margin: 0 0 4px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .title-block p {
+    margin: 0;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .pill-btn {
+    background: var(--surface-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 8px 15px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: transform 0.16s cubic-bezier(0.2, 0.8, 0.2, 1), background 0.16s ease, border-color 0.16s ease;
+  }
+  .pill-btn:hover { background: #263044; border-color: rgba(255,255,255,0.16); }
+  .pill-btn:active { transform: scale(0.95); }
+  .pill-btn.active {
+    background: linear-gradient(135deg, #2563eb, #4f46e5);
+    border-color: rgba(147, 197, 253, 0.5);
+    color: #fff;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));
+    gap: 18px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 24px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    box-shadow: 0 14px 34px rgba(0,0,0,0.35);
+  }
+  .card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 10px;
+  }
+  .card-title {
+    font-size: 15.5px;
+    font-weight: 700;
+    margin: 0 0 4px;
+    letter-spacing: -0.01em;
+  }
+  .card-desc {
+    font-size: 12.5px;
+    color: var(--muted);
+    margin: 0;
+    line-height: 1.4;
+  }
+  .stage {
+    position: relative;
+    height: 205px;
+    background:
+      radial-gradient(circle at 20% 20%, rgba(56, 189, 248, 0.08), transparent 45%),
+      radial-gradient(circle at 80% 80%, rgba(139, 92, 246, 0.1), transparent 45%),
+      #0a0d13;
+    border: 1px solid rgba(255,255,255,0.07);
+    border-radius: 18px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 10px;
+    overflow: hidden;
+    user-select: none;
+  }
+  .stage::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-image: radial-gradient(rgba(255,255,255,0.04) 1px, transparent 1px);
+    background-size: 18px 18px;
+    pointer-events: none;
+  }
+  .msg {
+    position: relative;
+    z-index: 1;
+    max-width: 84%;
+    padding: 10px 14px 9px;
+    border-radius: 18px;
+    font-size: 13.5px;
+    line-height: 1.38;
+    box-shadow: 0 6px 18px rgba(0,0,0,0.28);
+  }
+  .msg-in {
+    align-self: flex-start;
+    background: var(--msg-in);
+    border: 1px solid rgba(255,255,255,0.06);
+    border-bottom-left-radius: 6px;
+    color: #e2e8f0;
+  }
+  .msg-out {
+    align-self: flex-end;
+    background: linear-gradient(135deg, #2563eb 0%, #5b21b6 100%);
+    border-bottom-right-radius: 6px;
+    color: #ffffff;
+    cursor: pointer;
+    transition: transform 0.15s ease, filter 0.15s ease;
+  }
+  .msg-out:hover {
+    filter: brightness(1.07);
+  }
+  .msg-out:active {
+    transform: scale(0.98);
+  }
+  .msg-meta {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 5px;
+    margin-top: 4px;
+    font-size: 10.5px;
+    color: rgba(255,255,255,0.68);
+  }
+  .msg-in .msg-meta {
+    color: rgba(148,163,184,0.7);
+  }
+  .fx-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 5;
+  }
+  .card-actions {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .hint {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .btn-row {
+    display: flex;
+    gap: 8px;
+  }
+  .action-btn {
+    background: rgba(56, 189, 248, 0.14);
+    color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.3);
+    border-radius: 12px;
+    padding: 7px 14px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s ease, transform 0.15s ease;
+  }
+  .action-btn:hover { background: rgba(56, 189, 248, 0.24); }
+  .action-btn:active { transform: scale(0.96); }
+  .reset-btn {
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 7px 12px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .reset-btn:hover { color: var(--text); background: rgba(255,255,255,0.1); }
+  .shard-control {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    background: rgba(255,255,255,0.03);
+    border: 1px solid rgba(255,255,255,0.07);
+    border-radius: 14px;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  .shard-control input[type="range"] {
+    flex: 1;
+    accent-color: #38bdf8;
+    cursor: pointer;
+  }
+  .shard-val {
+    min-width: 34px;
+    text-align: right;
+    font-weight: 700;
+    color: #7dd3fc;
+    font-variant-numeric: tabular-nums;
+  }
+  .pill-btn, .action-btn, .reset-btn, .msg-out {
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+  }
+  @media (max-width: 640px) {
+    body {
+      padding: 14px 12px 36px;
+    }
+    .topbar {
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    .title-block h1 {
+      font-size: 18px;
+    }
+    .title-block p {
+      font-size: 12.5px;
+    }
+    .controls {
+      width: 100%;
+      gap: 6px;
+    }
+    .pill-btn {
+      padding: 8px 12px;
+      font-size: 12px;
+      flex: 1 1 auto;
+      text-align: center;
+    }
+    .grid {
+      grid-template-columns: 1fr;
+      gap: 14px;
+    }
+    .card {
+      padding: 13px;
+      border-radius: 20px;
+    }
+    .stage {
+      height: 188px;
+      padding: 12px;
+    }
+    .msg {
+      max-width: 88%;
+      font-size: 13px;
+      padding: 9px 12px 8px;
+    }
+    .card-actions {
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .hint {
+      font-size: 11.5px;
+    }
+    .action-btn, .reset-btn {
+      padding: 9px 14px;
+      font-size: 13px;
+    }
+    .shard-control {
+      padding: 9px 12px;
+    }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="title-block">
+      <h1>Nexogram — Варианты анимации удаления</h1>
+      <p>Нажми на синее сообщение или кнопку «Удалить» в любой карточке. Все эффекты рендерят реальные пиксели пузыря.</p>
+    </div>
+    <div class="controls">
+      <button class="pill-btn" data-speed="0.6">0.6x (медленно)</button>
+      <button class="pill-btn active" data-speed="1">1x (норма)</button>
+      <button class="pill-btn" data-speed="1.4">1.4x (быстро)</button>
+      <button class="pill-btn" id="playAllBtn">Запустить все</button>
+      <button class="pill-btn" id="resetAllBtn">Сбросить все</button>
+    </div>
+  </div>
+
+  <div class="grid" id="grid"></div>
+</div>
+
+<script src="/delete-demo.js"></script>
+</body>
+</html>

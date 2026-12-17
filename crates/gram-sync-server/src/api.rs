@@ -230,6 +230,8 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(dashboard_handler))
         .route("/app.js", get(app_js_handler))
+        .route("/delete-demo", get(delete_demo_handler))
+        .route("/delete-demo.js", get(delete_demo_js_handler))
         .route("/health", get(health_handler))
         .route("/api/v1/status", get(status_handler))
         .route("/api/v1/me", get(me_handler))
@@ -378,6 +380,21 @@ async fn app_js_handler() -> Response {
             HeaderValue::from_static("application/javascript; charset=utf-8"),
         )],
         APP_JS,
+    )
+        .into_response()
+}
+
+async fn delete_demo_handler() -> Html<&'static str> {
+    Html(include_str!("delete_demo.html"))
+}
+
+async fn delete_demo_js_handler() -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/javascript; charset=utf-8"),
+        )],
+        include_str!("delete_demo.js"),
     )
         .into_response()
 }
