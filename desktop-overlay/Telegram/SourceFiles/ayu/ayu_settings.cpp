@@ -814,6 +814,30 @@ void AyuSettings::setCloudSyncLastSeq(int64 val) {
 	save();
 }
 
+void AyuSettings::setAiProvider(const QString &val) {
+	if (_aiProvider.current() == val) return;
+	_aiProvider = val;
+	save();
+}
+
+void AyuSettings::setAiApiKey(const QString &val) {
+	if (_aiApiKey.current() == val) return;
+	_aiApiKey = val;
+	save();
+}
+
+void AyuSettings::setAiModel(const QString &val) {
+	if (_aiModel.current() == val) return;
+	_aiModel = val;
+	save();
+}
+
+void AyuSettings::setAiBaseUrl(const QString &val) {
+	if (_aiBaseUrl.current() == val) return;
+	_aiBaseUrl = val;
+	save();
+}
+
 void AyuSettings::setDeletedMark(const QString &val) {
 	if (_deletedMark.current() == val) return;
 	_deletedMark = val;
@@ -1226,6 +1250,10 @@ void to_json(nlohmann::json &j, const AyuSettings &s) {
 		{"cloudSyncUrl", s._cloudSyncUrl.current()},
 		{"cloudSyncToken", s._cloudSyncToken.current()},
 		{"cloudSyncLastSeq", s._cloudSyncLastSeq.current()},
+		{"aiProvider", s._aiProvider.current()},
+		{"aiApiKey", s._aiApiKey.current()},
+		{"aiModel", s._aiModel.current()},
+		{"aiBaseUrl", s._aiBaseUrl.current()},
 		{"editedMark", s._editedMark.current()},
 		{"unlimitedRecentStickers", s._unlimitedRecentStickers.current()},
 		{"showReactionsPanelInContextMenu", s._showReactionsPanelInContextMenu.current()},
@@ -1342,6 +1370,10 @@ void from_json(const nlohmann::json &j, AyuSettings &s) {
 	s._cloudSyncUrl = j.value("cloudSyncUrl", defaults._cloudSyncUrl.current());
 	s._cloudSyncToken = j.value("cloudSyncToken", defaults._cloudSyncToken.current());
 	s._cloudSyncLastSeq = j.value("cloudSyncLastSeq", defaults._cloudSyncLastSeq.current());
+	s._aiProvider = j.value("aiProvider", defaults._aiProvider.current());
+	s._aiApiKey = j.value("aiApiKey", defaults._aiApiKey.current());
+	s._aiModel = j.value("aiModel", defaults._aiModel.current());
+	s._aiBaseUrl = j.value("aiBaseUrl", defaults._aiBaseUrl.current());
 	s._editedMark = j.value("editedMark", defaults._editedMark.current());
 	s._unlimitedRecentStickers = j.value("unlimitedRecentStickers", defaults._unlimitedRecentStickers.current());
 	s._showReactionsPanelInContextMenu = j.value("showReactionsPanelInContextMenu", defaults._showReactionsPanelInContextMenu.current());
