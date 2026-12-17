@@ -590,6 +590,22 @@ bool AddForwardSelectedAction(
 			ExtractIdsList(request.selectedItems),
 			callback);
 	}, &st::menuIconForward);
+	menu->addAction(QString("Переслать без автора"), [=] {
+		const auto weak = base::make_weak(list);
+		const auto callback = [=] {
+			if (const auto strong = weak.get()) {
+				strong->cancelSelection();
+			}
+		};
+		auto draft = Data::ForwardDraft{
+			.ids = ExtractIdsList(request.selectedItems),
+			.options = Data::ForwardOptions::NoSenderNames,
+		};
+		Window::ShowForwardMessagesBox(
+			request.navigation,
+			std::move(draft),
+			callback);
+	}, &st::menuIconForward);
 	return true;
 }
 
