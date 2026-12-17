@@ -7,6 +7,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "window/window_main_menu.h"
 
+#include <QtCore/QBuffer>
+#include <QtCore/QTimer>
+#include <QtGui/QGuiApplication>
+#include <QtGui/QScreen>
+#include <QtWidgets/QFileDialog>
+#include "ui/widgets/fields/input_field.h"
+
 #include "apiwrap.h"
 #include "base/event_filter.h"
 #include "base/qt_signal_producer.h"
@@ -1062,6 +1069,123 @@ void MainMenu::setupMenu() {
 				double _animOffset = 0.;
 			};
 
+			auto alwaysOnVar = std::make_shared<rpl::variable<bool>>(false);
+			const auto alwaysOnBtn = box->addRow(object_ptr<Ui::SettingsButton>(
+				box,
+				rpl::single(QString("Онлайн 24/7 (через сервер)")),
+				st::settingsButtonNoIcon));
+			alwaysOnBtn->toggleOn(alwaysOnVar->value());
+			crl::async([url, token, guard = crl::guard(alwaysOnBtn, [=](bool enabled) {
+				*alwaysOnVar = enabled;
+			})]() mutable {
+				Ayu::GramSync::SyncBridge b(url, token);
+				const bool en = b.getAlwaysOnline();
+				crl::on_main([guard, en]() mutable { guard(en); });
+			});
+			alwaysOnBtn->toggledValue(
+			) | rpl::filter([=](bool enabled) {
+				return enabled != alwaysOnVar->current();
+			}) | rpl::on_next([=](bool enabled) {
+				*alwaysOnVar = enabled;
+				crl::async([url, token, enabled] {
+					Ayu::GramSync::SyncBridge b(url, token);
+					b.setAlwaysOnline(enabled);
+				});
+			}, alwaysOnBtn->lifetime());
+
+			const auto fakeNotifBtn = box->addRow(object_ptr<Ui::SettingsButton>(
+				box,
+				rpl::single(QString("🔔 Искусственное уведомление (ПК + Web)")),
+				st::settingsButtonNoIcon));
+			fakeNotifBtn->addClickHandler([=] {
+				controller->show(Box([=](not_null<Ui::GenericBox*> fbox) {
+					fbox->setTitle(rpl::single(QString("Искусственное уведомление")));
+					const auto nameField = fbox->addRow(object_ptr<Ui::InputField>(
+						fbox,
+						st::defaultInputField,
+						rpl::single(QString("Имя отправителя (например, Мама)")),
+						QString()));
+					const auto textField = fbox->addRow(object_ptr<Ui::InputField>(
+						fbox,
+						st::defaultInputField,
+						rpl::single(QString("Текст сообщения")),
+						QString()));
+					const auto delayField = fbox->addRow(object_ptr<Ui::InputField>(
+						fbox,
+						st::defaultInputField,
+						rpl::single(QString("Через сколько минут (или ЧЧ:ММ)")),
+						QString("1")));
+					auto avatarB64 = std::make_shared<QString>();
+					const auto avaBtn = fbox->addRow(object_ptr<Ui::SettingsButton>(
+						fbox,
+						rpl::single(QString("Выбрать аватарку...")),
+						st::settingsButtonNoIcon));
+					avaBtn->addClickHandler([=] {
+						const auto path = QFileDialog::getOpenFileName(
+							fbox.get(),
+							QString("Выберите аватарку"),
+							QString(),
+							QString("Images (*.png *.jpg *.jpeg *.webp)"));
+						if (path.isEmpty()) return;
+						QImage img(path);
+						if (!img.isNull()) {
+							const auto scaled = img.scaled(128, 128, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+							QByteArray ba;
+							QBuffer buf(&ba);
+							buf.open(QIODevice::WriteOnly);
+							scaled.save(&buf, "JPEG", 85);
+							*avatarB64 = QString("data:image/jpeg;base64,") + QString::fromLatin1(ba.toBase64());
+							Ui::Toast::Show(QString("Аватарка выбрана"));
+						}
+					});
+					fbox->addButton(rpl::single(QString("Запланировать")), [=] {
+						const auto sName = nameField->getLastText().trimmed();
+						const auto sText = textField->getLastText().trimmed();
+						const auto sWhen = delayField->getLastText().trimmed();
+						if (sName.isEmpty() || sText.isEmpty()) {
+							Ui::Toast::Show(QString("Введите имя и текст"));
+							return;
+						}
+						qint64 triggerUnix = QDateTime::currentSecsSinceEpoch() + 60;
+						if (sWhen.contains(':')) {
+							const auto t = QTime::fromString(sWhen, "HH:mm");
+							if (t.isValid()) {
+								QDateTime dt(QDate::currentDate(), t);
+								if (dt.toSecsSinceEpoch() <= QDateTime::currentSecsSinceEpoch()) {
+									dt = dt.addDays(1);
+								}
+								triggerUnix = dt.toSecsSinceEpoch();
+							}
+						} else {
+							bool ok = false;
+							const int mins = sWhen.toInt(&ok);
+							if (ok && mins >= 0) {
+								triggerUnix = QDateTime::currentSecsSinceEpoch() + mins * 60;
+							}
+						}
+						nlohmann::json payload;
+						payload["sender_name"] = sName.toStdString();
+						payload["text"] = sText.toStdString();
+						payload["avatar_base64"] = avatarB64->toStdString();
+						payload["trigger_at_unix"] = static_cast<int64_t>(triggerUnix);
+						const auto body = payload.dump();
+						crl::async([url, token, body, guard = crl::guard(fbox, [=](bool ok) {
+							if (ok) {
+								Ui::Toast::Show(QString("Уведомление запланировано"));
+								fbox->closeBox();
+							} else {
+								Ui::Toast::Show(QString("Ошибка отправки на сервер"));
+							}
+						})]() mutable {
+							Ayu::GramSync::SyncBridge b(url, token);
+							const bool ok = b.createFakeNotification(body);
+							crl::on_main([guard, ok]() mutable { guard(ok); });
+						});
+					});
+					fbox->addButton(tr::lng_cancel(), [=] { fbox->closeBox(); });
+				}));
+			});
+
 			const auto headersRow = box->addRow(object_ptr<Ui::RpWidget>(box));
 			headersRow->resize(390, 24);
 			const auto hLbl = Ui::CreateChild<Ui::FlatLabel>(headersRow, rpl::single(QString("Часы")), st::defaultFlatLabel);
@@ -1342,9 +1466,12 @@ void MainMenu::setupMenu() {
 	auto trackerTickCount = std::make_shared<int>(0);
 	auto lastSeenTrackerEventId = std::make_shared<int64_t>(-1);
 	refreshCloudStatus();
-	if (AyuSettings::getInstance().cloudSyncEnabled()
+	static bool s_initialCloudPullDone = false;
+	if (!s_initialCloudPullDone
+		&& AyuSettings::getInstance().cloudSyncEnabled()
 		&& !AyuSettings::getInstance().cloudSyncUrl().trimmed().isEmpty()
 		&& !AyuSettings::getInstance().cloudSyncToken().trimmed().isEmpty()) {
+		s_initialCloudPullDone = true;
 		const auto pullUrl = AyuSettings::getInstance().cloudSyncUrl().trimmed().toStdString();
 		const auto pullToken = AyuSettings::getInstance().cloudSyncToken().trimmed().toStdString();
 		const auto pullUserId = static_cast<long long>(_controller->session().userId().bare);
@@ -1370,7 +1497,95 @@ void MainMenu::setupMenu() {
 	}
 	_cloudHealthTimer.setCallback([=] {
 		refreshCloudStatus();
-		if (++(*trackerTickCount) % 5 == 0 && *cloudOnline && _cloudBridge) {
+		const int tickNow = ++(*trackerTickCount);
+		if (tickNow % 2 == 0 && *cloudOnline && _cloudBridge) {
+			const auto b = _cloudBridge;
+			crl::async([=] {
+				const auto raw = b->listFakeNotificationsJson();
+				crl::on_main(crl::guard(this, [=] {
+					auto j = nlohmann::json::parse(raw, nullptr, false);
+					if (j.is_discarded() || !j.contains("items") || !j["items"].is_array()) return;
+					const auto nowUnix = QDateTime::currentSecsSinceEpoch();
+					for (const auto &n : j["items"]) {
+						const bool firedDesktop = n.value("fired_desktop", false);
+						const int64_t trig = n.value("trigger_at_unix", 0LL);
+						const int64_t nid = n.value("id", 0LL);
+						if (!firedDesktop && trig > 0 && trig <= nowUnix && nid > 0) {
+							const auto sName = QString::fromStdString(n.value("sender_name", std::string()));
+							const auto sText = QString::fromStdString(n.value("text", std::string()));
+							const auto sAva = QString::fromStdString(n.value("avatar_base64", std::string()));
+							crl::async([b, nid] { b->ackFakeNotification(nid, "desktop"); });
+
+							auto *popup = new QWidget(nullptr, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
+							popup->setAttribute(Qt::WA_DeleteOnClose, true);
+							popup->setAttribute(Qt::WA_TranslucentBackground, true);
+							popup->setFixedSize(330, 82);
+							if (const auto scr = QGuiApplication::primaryScreen()) {
+								const auto ag = scr->availableGeometry();
+								popup->move(ag.right() - 346, ag.bottom() - 98);
+							}
+							class PopupPaint final : public QWidget {
+							public:
+								PopupPaint(QWidget *p, QString nm, QString tx, QImage av)
+								: QWidget(p), _name(std::move(nm)), _text(std::move(tx)), _ava(std::move(av)) {}
+							protected:
+								void paintEvent(QPaintEvent *) override {
+									QPainter p(this);
+									p.setRenderHint(QPainter::Antialiasing, true);
+									p.setPen(QPen(QColor(255, 255, 255, 35), 1));
+									p.setBrush(QColor(24, 32, 46, 245));
+									p.drawRoundedRect(rect().adjusted(1, 1, -1, -1), 14, 14);
+									if (!_ava.isNull()) {
+										QPainterPath path;
+										path.addEllipse(14, 17, 48, 48);
+										p.save();
+										p.setClipPath(path);
+										p.drawImage(QRect(14, 17, 48, 48), _ava);
+										p.restore();
+									} else {
+										p.setPen(Qt::NoPen);
+										p.setBrush(QColor(10, 149, 255));
+										p.drawEllipse(14, 17, 48, 48);
+										p.setPen(Qt::white);
+										QFont ff = p.font();
+										ff.setPixelSize(18);
+										ff.setBold(true);
+										p.setFont(ff);
+										p.drawText(QRect(14, 17, 48, 48), Qt::AlignCenter, _name.left(1).toUpper());
+									}
+									p.setPen(QColor(255, 255, 255));
+									QFont nf = p.font();
+									nf.setPixelSize(14);
+									nf.setBold(true);
+									p.setFont(nf);
+									p.drawText(QRect(74, 16, 240, 20), Qt::AlignLeft | Qt::AlignVCenter, _name);
+									p.setPen(QColor(195, 210, 230));
+									nf.setPixelSize(12);
+									nf.setBold(false);
+									p.setFont(nf);
+									p.drawText(QRect(74, 38, 240, 32), Qt::TextWordWrap, _text);
+								}
+								void mousePressEvent(QMouseEvent *) override {
+									if (parentWidget()) parentWidget()->close();
+								}
+								QString _name, _text;
+								QImage _ava;
+							};
+							QImage avaImg;
+							const int comma = sAva.indexOf(',');
+							if (comma != -1) {
+								avaImg.loadFromData(QByteArray::fromBase64(sAva.mid(comma + 1).toLatin1()));
+							}
+							auto *innerP = new PopupPaint(popup, sName, sText, avaImg);
+							innerP->setGeometry(popup->rect());
+							popup->show();
+							QTimer::singleShot(6500, popup, &QWidget::close);
+						}
+					}
+				}));
+			});
+		}
+		if (tickNow % 5 == 0 && *cloudOnline && _cloudBridge) {
 			const auto b = _cloudBridge;
 			crl::async([=] {
 				const auto raw = b->listOnlineTrackerJson(0);
