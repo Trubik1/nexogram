@@ -5,6 +5,7 @@
 //
 // Copyright @Radolyn, 2026
 #include "ayu/ui/context_menu/context_menu.h"
+#include "ayu/ui/chat_ai_analysis_box.h"
 #include "ayu/ui/video_circle_viewer.h"
 
 #include "ayu/features/gram_sync/gram_sync_bridge.h"
@@ -375,6 +376,13 @@ void AddAyuGramActions(PeerData *peerData,
 					},
 					isLocked ? &st::menuIconCaptionShow : &st::menuIconLock);
 			}
+			addAction(
+				QString("Анализ чата с ИИ"),
+				[=]
+				{
+					Ayu::ShowChatAiAnalysisBox(sessionController, peerData);
+				},
+				&st::menuIconStats);
 			if (saveDeletedMessages) {
 				if (user && !user->isBot()) {
 					const auto uid = static_cast<int64_t>(user->id.value);

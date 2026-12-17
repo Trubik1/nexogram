@@ -91,6 +91,12 @@ public:
     /// Sets or clears chat exclusion on the 24/7 Cloud Sync server.
     [[nodiscard]] bool setChatExcluded(int64_t chatId, bool excluded, bool purge = false) const;
 
+    [[nodiscard]] bool getAlwaysOnline() const;
+    [[nodiscard]] bool setAlwaysOnline(bool enabled) const;
+    [[nodiscard]] std::string listFakeNotificationsJson() const;
+    [[nodiscard]] bool createFakeNotification(const std::string &payloadJson) const;
+    [[nodiscard]] bool ackFakeNotification(int64_t id, const std::string &target = "desktop") const;
+
     /// Exports local deleted/edited messages into a portable `.json` backup.
     [[nodiscard]] static bool exportLocalDatabaseToJson(
         const std::string &outPath,

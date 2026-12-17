@@ -261,6 +261,7 @@ pub async fn interactive_login(cfg: &ServerConfig) -> Result<()> {
     Ok(())
 }
 
+/// Classifies a message's media for vault archival / media caching.
 fn classify_media(media: &Media) -> (&'static str, Option<String>) {
     match media {
         Media::Photo(_) => ("photo", None),
@@ -859,5 +860,98 @@ async fn handle_auto_reply_rules(
         let _ = db.mark_auto_reply_triggered(rule.id, rule.one_shot, chrono::Utc::now().timestamp()).await;
         info!(rule_id = rule.id, chat_id, one_shot = rule.one_shot, "Sent 24/7 auto-reply");
         break;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify_media;
+    use grammers_client::types::{media, Media};
+    use grammers_tl_types as tl;
+
+    fn doc_media(
+        mime_type: &str,
+        size: i64,
+        attributes: Vec<tl::enums::DocumentAttribute>,
+    ) -> Media {
+        let raw = tl::types::MessageMediaDocument {
+            nopremium: false,
+            spoiler: false,
+            video: false,
+            round: false,
+            voice: false,
+            document: Some(tl::enums::Document::Document(tl::types::Document {
+                id: 1,
+                access_hash: 2,
+                file_reference: Vec::new(),
+                date: 0,
+                mime_type: mime_type.to_string(),
+                size,
+                thumbs: None,
+                video_thumbs: None,
+                dc_id: 1,
+                attributes,
+            })),
+            alt_document: None,
+            ttl_seconds: None,
+        };
+        Media::Document(media::Document::from_raw_media(raw))
+    }
+
+    fn filename_attr(name: &str) -> tl::enums::DocumentAttribute {
+        tl::enums::DocumentAttribute::Filename(tl::types::DocumentAttributeFilename {
+            file_name: name.to_string(),
+        })
+    }
+
+    #[test]
+    fn classify_media_photo() {
+        let raw = tl::types::MessageMediaPhoto {
+            spoiler: false,
+            photo: None,
+            ttl_seconds: None,
+        };
+        let m = Media::Photo(media::Photo::from_raw_media(raw));
+        assert_eq!(classify_media(&m), ("photo", None));
+    }
+
+    #[test]
+    fn classify_media_document_with_name() {
+        let m = doc_media(
+            "application/pdf",
+            1024,
+            vec![filename_attr("report.pdf")],
+        );
+        assert_eq!(
+            classify_media(&m),
+            ("document", Some("report.pdf".to_string()))
+        );
+    }
+
+    #[test]
+    fn classify_media_document_without_name() {
+        // A document with no filename attribute must not yield an empty string name.
+        let m = doc_media("application/octet-stream", 10, vec![]);
+        assert_eq!(classify_media(&m), ("document", None));
+    }
+
+    #[test]
+    fn classify_media_document_empty_filename_is_none() {
+        // Telegram sometimes sends an empty file_name; it must map to None, not Some("").
+        let m = doc_media("image/png", 10, vec![filename_attr("")]);
+        assert_eq!(classify_media(&m), ("document", None));
+    }
+
+    #[test]
+    fn classify_media_unsupported_falls_back_to_media() {
+        let raw = tl::types::MessageMediaContact {
+            user_id: 1,
+            first_name: "A".into(),
+            last_name: "B".into(),
+            vcard: String::new(),
+            phone_number: "+100".into(),
+        };
+        let m = Media::Contact(media::Contact::from_raw_media(raw));
+        assert_eq!(classify_media(&m), ("media", None));
     }
 }

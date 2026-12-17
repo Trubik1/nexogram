@@ -54,7 +54,7 @@ void BuildTranslator(SectionBuilder &builder, AyuSectionBuilder &ayu) {
 	auto *settings = &AyuSettings::getInstance();
 
 	const auto options = std::vector{
-		std::pair(TranslationProvider::Telegram, QString("Telegram")),
+		std::pair(TranslationProvider::Telegram, QString("Telegram (только для пользователей премиум)")),
 		std::pair(TranslationProvider::Google, QString("Google")),
 		std::pair(TranslationProvider::Yandex, QString("Yandex")),
 	};
@@ -196,24 +196,6 @@ void BuildQoLToggles(SectionBuilder &builder, AyuSectionBuilder &ayu) {
 		.setter = &AyuSettings::setDisableOpenLinkWarning,
 	});
 
-	ayu.addCollapsibleToggle({
-		.id = u"ayu/similarChannels"_q,
-		.title = tr::ayu_DisableSimilarChannels(),
-		.checkboxes = {
-			NestedEntry{
-				tr::ayu_CollapseSimilarChannels(tr::now),
-				[] { return AyuSettings::getInstance().collapseSimilarChannels(); },
-				[](bool v) { AyuSettings::getInstance().setCollapseSimilarChannels(v); }
-			},
-			NestedEntry{
-				tr::ayu_HideSimilarChannelsTab(tr::now),
-				[] { return AyuSettings::getInstance().hideSimilarChannels(); },
-				[](bool v) { AyuSettings::getInstance().setHideSimilarChannels(v); }
-			}
-		},
-		.toggledWhenAll = true,
-	});
-
 	ayu.addSettingToggle({
 		.id = u"ayu/disableNotificationsDelay"_q,
 		.title = tr::ayu_DisableNotificationsDelay(),
@@ -222,27 +204,6 @@ void BuildQoLToggles(SectionBuilder &builder, AyuSectionBuilder &ayu) {
 	});
 
 	ayu.addSectionDivider();
-
-	const auto zalgoButton = builder.addButton({
-		.id = u"ayu/filterZalgo"_q,
-		.title = tr::ayu_FilterZalgo(),
-		.st = &st::settingsButtonNoIcon,
-		.toggled = rpl::single(settings->filterZalgo()),
-	});
-	if (zalgoButton) {
-		zalgoButton->toggledValue(
-		) | rpl::filter(
-			[=](bool enabled) {
-				return (enabled != settings->filterZalgo());
-			}
-		) | on_next(
-			[=](bool enabled) {
-				AyuSettings::getInstance().setFilterZalgo(enabled);
-				ShowRestartPrompt(controller);
-			},
-			zalgoButton->lifetime());
-		ayu.addBetaBadge(zalgoButton);
-	}
 
 	ayu.addSettingToggle({
 		.id = u"ayu/improveLinkPreviews"_q,
@@ -296,24 +257,6 @@ void BuildQoLToggles(SectionBuilder &builder, AyuSectionBuilder &ayu) {
 		.title = tr::ayu_SettingsSpoofWebviewAsAndroid(),
 		.getter = &AyuSettings::spoofWebviewAsAndroid,
 		.setter = &AyuSettings::setSpoofWebviewAsAndroid,
-	});
-
-	ayu.addCollapsibleToggle({
-		.id = u"ayu/biggerWindow"_q,
-		.title = tr::ayu_SettingsBiggerWindow(),
-		.checkboxes = {
-			NestedEntry{
-				tr::ayu_SettingsIncreaseWebviewHeight(tr::now),
-				[] { return AyuSettings::getInstance().increaseWebviewHeight(); },
-				[](bool v) { AyuSettings::getInstance().setIncreaseWebviewHeight(v); }
-			},
-			NestedEntry{
-				tr::ayu_SettingsIncreaseWebviewWidth(tr::now),
-				[] { return AyuSettings::getInstance().increaseWebviewWidth(); },
-				[](bool v) { AyuSettings::getInstance().setIncreaseWebviewWidth(v); }
-			}
-		},
-		.toggledWhenAll = false,
 	});
 }
 
@@ -894,6 +837,118 @@ void BuildNexogramExtensions(SectionBuilder &builder, AyuSectionBuilder &ayu) {
 	});
 }
 
+void BuildAiAnalysis(SectionBuilder &builder) {
+	builder.addSubsectionTitle(rpl::single(QString("ИИ-анализ чатов")));
+	auto *settings = &AyuSettings::getInstance();
+
+	const auto providers = std::vector<std::pair<QString, QString>>{
+		{ u"gemini"_q, QString("Google Gemini") },
+		{ u"openai"_q, QString("OpenAI (ChatGPT)") },
+		{ u"openrouter"_q, QString("OpenRouter") },
+		{ u"groq"_q, QString("Groq") },
+		{ u"deepseek"_q, QString("DeepSeek") },
+		{ u"custom"_q, QString("Свой Base URL") },
+	};
+
+	auto providerLabel = settings->aiProviderValue()
+		| rpl::map([providers](const QString &val) {
+			for (const auto &p : providers) {
+				if (p.first == val) return p.second;
+			}
+			return QString("Google Gemini");
+		});
+
+	builder.addButton({
+		.id = u"nexogram/aiProvider"_q,
+		.title = rpl::single(QString("Провайдер ИИ")),
+		.st = &st::settingsButtonNoIcon,
+		.label = std::move(providerLabel),
+		.onClick = [=] {
+			if (const auto controller = Core::App().activeWindow()->sessionController()) {
+				controller->show(Box([=](not_null<Ui::GenericBox*> box) {
+					auto labels = std::vector<QString>();
+					int initIdx = 0;
+					const auto cur = AyuSettings::getInstance().aiProvider();
+					for (int i = 0; i < int(providers.size()); ++i) {
+						labels.push_back(providers[i].second);
+						if (providers[i].first == cur) initIdx = i;
+					}
+					SingleChoiceBox(box, {
+						.title = rpl::single(QString("Провайдер ИИ")),
+						.options = std::move(labels),
+						.initialSelection = initIdx,
+						.callback = [=](int idx) {
+							if (idx >= 0 && idx < int(providers.size())) {
+								AyuSettings::getInstance().setAiProvider(providers[idx].first);
+							}
+						},
+					});
+				}));
+			}
+		},
+	});
+
+	auto keyLabel = settings->aiApiKeyValue()
+		| rpl::map([](const QString &v) {
+			return v.trimmed().isEmpty() ? QString("Не задан") : QString("Задан (••••••••)");
+		});
+
+	builder.addButton({
+		.id = u"nexogram/aiApiKey"_q,
+		.title = rpl::single(QString("API-ключ")),
+		.st = &st::settingsButtonNoIcon,
+		.label = std::move(keyLabel),
+		.onClick = [=] {
+			ShowCloudSyncInputBox(
+				QString("API-ключ ИИ"),
+				QString("Вставьте ваш API-ключ..."),
+				settings->aiApiKey(),
+				true,
+				[=](const QString &val) { settings->setAiApiKey(val); });
+		},
+	});
+
+	auto modelLabel = settings->aiModelValue()
+		| rpl::map([](const QString &v) {
+			return v.trimmed().isEmpty() ? QString("По умолчанию") : v;
+		});
+
+	builder.addButton({
+		.id = u"nexogram/aiModel"_q,
+		.title = rpl::single(QString("Модель (опционально)")),
+		.st = &st::settingsButtonNoIcon,
+		.label = std::move(modelLabel),
+		.onClick = [=] {
+			ShowCloudSyncInputBox(
+				QString("Модель ИИ"),
+				QString("Например: gemini-2.5-flash или gpt-4o-mini"),
+				settings->aiModel(),
+				false,
+				[=](const QString &val) { settings->setAiModel(val); });
+		},
+	});
+
+	auto baseUrlLabel = settings->aiBaseUrlValue()
+		| rpl::map([](const QString &v) {
+			return v.trimmed().isEmpty() ? QString("Стандартный") : v;
+		});
+
+	builder.addButton({
+		.id = u"nexogram/aiBaseUrl"_q,
+		.title = rpl::single(QString("Base URL (для Custom)")),
+		.st = &st::settingsButtonNoIcon,
+		.label = std::move(baseUrlLabel),
+		.onClick = [=] {
+			ShowCloudSyncInputBox(
+				QString("Custom Base URL"),
+				QString("https://api.openai.com/v1"),
+				settings->aiBaseUrl(),
+				false,
+				[=](const QString &val) { settings->setAiBaseUrl(val); });
+		},
+	});
+}
+
 const auto kMeta = BuildHelper({
 	.id = AyuGeneral::Id(),
 	.parentId = AyuMain::Id(),
@@ -907,7 +962,7 @@ const auto kMeta = BuildHelper({
 	builder.addSkip();
 	BuildCloudSync(builder, ayu);
 	builder.addSkip();
-	// moved to AyuUtilities
+	BuildAiAnalysis(builder);
 	builder.addSkip();
 });
 

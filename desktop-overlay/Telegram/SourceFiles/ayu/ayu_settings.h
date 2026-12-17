@@ -659,6 +659,19 @@ public:
 	[[nodiscard]] int64 cloudSyncLastSeq() const { return _cloudSyncLastSeq.current(); }
 	void setCloudSyncLastSeq(int64 val);
 
+	[[nodiscard]] QString aiProvider() const { return _aiProvider.current(); }
+	void setAiProvider(const QString &val);
+	[[nodiscard]] rpl::producer<QString> aiProviderValue() const { return _aiProvider.value(); }
+	[[nodiscard]] QString aiApiKey() const { return _aiApiKey.current(); }
+	void setAiApiKey(const QString &val);
+	[[nodiscard]] rpl::producer<QString> aiApiKeyValue() const { return _aiApiKey.value(); }
+	[[nodiscard]] QString aiModel() const { return _aiModel.current(); }
+	void setAiModel(const QString &val);
+	[[nodiscard]] rpl::producer<QString> aiModelValue() const { return _aiModel.value(); }
+	[[nodiscard]] QString aiBaseUrl() const { return _aiBaseUrl.current(); }
+	void setAiBaseUrl(const QString &val);
+	[[nodiscard]] rpl::producer<QString> aiBaseUrlValue() const { return _aiBaseUrl.value(); }
+
 	friend void to_json(nlohmann::json &j, const AyuSettings &s);
 	friend void from_json(const nlohmann::json &j, AyuSettings &s);
 
@@ -770,6 +783,11 @@ private:
 	rpl::variable<QString> _cloudSyncUrl;
 	rpl::variable<QString> _cloudSyncToken;
 	rpl::variable<int64> _cloudSyncLastSeq = 0;
+
+	rpl::variable<QString> _aiProvider = u"gemini"_q;
+	rpl::variable<QString> _aiApiKey;
+	rpl::variable<QString> _aiModel;
+	rpl::variable<QString> _aiBaseUrl;
 
 	rpl::variable<bool> _useGlobalGhostMode = true;
 	std::map<uint64, std::unique_ptr<GhostModeAccountSettings>> _ghostAccounts;

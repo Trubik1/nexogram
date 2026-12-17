@@ -22,6 +22,12 @@ char* gram_core_delete_scheduled_online_json(const GramSyncClient* client, int64
 char* gram_core_track_user_json(const GramSyncClient* client, int64_t user_id, const char* label);
 char* gram_core_untrack_user_json(const GramSyncClient* client, int64_t user_id);
 char* gram_core_list_online_tracker_json(const GramSyncClient* client, int64_t user_id);
+char* gram_core_ai_chat_json(const char* request_json);
+char* gram_core_get_always_online_json(const GramSyncClient* client);
+char* gram_core_set_always_online_json(const GramSyncClient* client, bool enabled);
+char* gram_core_list_fake_notifications_json(const GramSyncClient* client);
+char* gram_core_create_fake_notification_json(const GramSyncClient* client, const char* payload_json);
+char* gram_core_ack_fake_notification_json(const GramSyncClient* client, int64_t id, const char* target);
 void gram_core_free_string(char* s);
 
 #ifdef __cplusplus
