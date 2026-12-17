@@ -5,6 +5,7 @@ use std::path::Path;
 use std::ptr;
 use tokio::runtime::Runtime;
 
+mod ai;
 mod db_merge;
 
 /// Thread-safe Rust sync client used by both Desktop (C++ FFI) and Android (JNI).
@@ -548,6 +549,141 @@ pub unsafe extern "C" fn gram_core_unexclude_chat_json(
     }
 }
 
+/// Executes an AI chat completion request (`AiChatRequest` JSON) and returns
+/// `{ "ok": true, "reply": "..." }` or `{ "ok": false, "error": "..." }`.
+///
+/// # Safety
+/// `request_json` must be a valid null-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn gram_core_ai_chat_json(request_json: *const c_char) -> *mut c_char {
+    if request_json.is_null() {
+        return to_c_string(r#"{"ok":false,"error":"request_json is null"}"#.to_string());
+    }
+    let Ok(raw) = CStr::from_ptr(request_json).to_str() else {
+        return to_c_string(r#"{"ok":false,"error":"invalid utf-8"}"#.to_string());
+    };
+    let req: ai::AiChatRequest = match serde_json::from_str(raw) {
+        Ok(r) => r,
+        Err(err) => {
+            return to_c_string(serde_json::json!({ "ok": false, "error": err.to_string() }).to_string())
+        }
+    };
+    match ai::execute_ai_chat(&req) {
+        Ok(reply) => to_c_string(serde_json::json!({ "ok": true, "reply": reply }).to_string()),
+        Err(err) => to_c_string(serde_json::json!({ "ok": false, "error": err.to_string() }).to_string()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gram_core_get_always_online_json(
+    client: *const GramSyncClient,
+) -> *mut c_char {
+    if client.is_null() {
+        return to_c_string(r#"{"enabled":false}"#.to_string());
+    }
+    let client = &*client;
+    let url = format!("{}/api/v1/always-online", client.base_url);
+    let res = client.rt.block_on(async {
+        let resp = client.http.get(&url).bearer_auth(&client.auth_token).send().await?.error_for_status()?;
+        resp.json::<serde_json::Value>().await.map_err(anyhow::Error::from)
+    });
+    match res {
+        Ok(v) => to_c_string(v.to_string()),
+        Err(err) => to_c_string(serde_json::json!({ "enabled": false, "error": err.to_string() }).to_string()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gram_core_set_always_online_json(
+    client: *const GramSyncClient,
+    enabled: bool,
+) -> *mut c_char {
+    if client.is_null() {
+        return to_c_string(r#"{"ok":false}"#.to_string());
+    }
+    let client = &*client;
+    let url = format!("{}/api/v1/always-online", client.base_url);
+    let res = client.rt.block_on(async {
+        let resp = client.http.post(&url).bearer_auth(&client.auth_token).json(&serde_json::json!({ "enabled": enabled })).send().await?.error_for_status()?;
+        resp.json::<serde_json::Value>().await.map_err(anyhow::Error::from)
+    });
+    match res {
+        Ok(v) => to_c_string(v.to_string()),
+        Err(err) => to_c_string(serde_json::json!({ "ok": false, "error": err.to_string() }).to_string()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gram_core_list_fake_notifications_json(
+    client: *const GramSyncClient,
+) -> *mut c_char {
+    if client.is_null() {
+        return to_c_string(r#"{"items":[]}"#.to_string());
+    }
+    let client = &*client;
+    let url = format!("{}/api/v1/fake-notifications", client.base_url);
+    let res = client.rt.block_on(async {
+        let resp = client.http.get(&url).bearer_auth(&client.auth_token).send().await?.error_for_status()?;
+        resp.json::<serde_json::Value>().await.map_err(anyhow::Error::from)
+    });
+    match res {
+        Ok(v) => to_c_string(v.to_string()),
+        Err(err) => to_c_string(serde_json::json!({ "items": [], "error": err.to_string() }).to_string()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gram_core_create_fake_notification_json(
+    client: *const GramSyncClient,
+    payload_json: *const c_char,
+) -> *mut c_char {
+    if client.is_null() || payload_json.is_null() {
+        return to_c_string(r#"{"ok":false}"#.to_string());
+    }
+    let client = &*client;
+    let Ok(raw) = CStr::from_ptr(payload_json).to_str() else {
+        return to_c_string(r#"{"ok":false}"#.to_string());
+    };
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return to_c_string(r#"{"ok":false}"#.to_string());
+    };
+    let url = format!("{}/api/v1/fake-notifications", client.base_url);
+    let res = client.rt.block_on(async {
+        let resp = client.http.post(&url).bearer_auth(&client.auth_token).json(&body).send().await?.error_for_status()?;
+        resp.json::<serde_json::Value>().await.map_err(anyhow::Error::from)
+    });
+    match res {
+        Ok(v) => to_c_string(v.to_string()),
+        Err(err) => to_c_string(serde_json::json!({ "ok": false, "error": err.to_string() }).to_string()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gram_core_ack_fake_notification_json(
+    client: *const GramSyncClient,
+    id: i64,
+    target: *const c_char,
+) -> *mut c_char {
+    if client.is_null() {
+        return to_c_string(r#"{"ok":false}"#.to_string());
+    }
+    let client = &*client;
+    let tgt = if target.is_null() {
+        "desktop"
+    } else {
+        CStr::from_ptr(target).to_str().unwrap_or("desktop")
+    };
+    let url = format!("{}/api/v1/fake-notifications/{}/ack", client.base_url, id);
+    let res = client.rt.block_on(async {
+        let resp = client.http.post(&url).bearer_auth(&client.auth_token).json(&serde_json::json!({ "target": tgt })).send().await?.error_for_status()?;
+        resp.json::<serde_json::Value>().await.map_err(anyhow::Error::from)
+    });
+    match res {
+        Ok(v) => to_c_string(v.to_string()),
+        Err(err) => to_c_string(serde_json::json!({ "ok": false, "error": err.to_string() }).to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,5 +749,72 @@ mod tests {
         assert_eq!(insp_json.edited_count, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn to_c_string_roundtrip_and_interior_nul() {
+        let p = to_c_string("hello".to_string());
+        assert!(!p.is_null());
+        let s = unsafe { CString::from_raw(p) };
+        assert_eq!(s.to_str().unwrap(), "hello");
+
+        // Interior NUL cannot become a C string: must yield null, not abort/leak.
+        assert!(to_c_string("bad\0string".to_string()).is_null());
+        // Empty string is a valid C string.
+        let empty = to_c_string(String::new());
+        let e = unsafe { CString::from_raw(empty) };
+        assert_eq!(e.to_bytes(), b"");
+    }
+
+    #[test]
+    fn client_new_trims_trailing_slash_from_base_url() {
+        let c = GramSyncClient::new("https://api.example.com///", "tok").unwrap();
+        assert_eq!(c.base_url, "https://api.example.com");
+        let c2 = GramSyncClient::new("https://h", "").unwrap();
+        assert_eq!(c2.base_url, "https://h");
+        assert_eq!(c2.auth_token, "");
+    }
+
+    #[test]
+    fn ffi_json_endpoints_handle_null_and_bad_utf8() {
+        unsafe {
+            // Null client: health/pull return a null pointer by contract.
+            let health = gram_core_health_json(ptr::null());
+            assert!(health.is_null());
+
+            let pull = gram_core_pull_sync_json(ptr::null(), 0, 1);
+            assert!(pull.is_null());
+
+            // Null client + null payload for push.
+            let push = gram_core_push_events_json(ptr::null(), ptr::null());
+            assert!(push.is_null());
+
+            // Inspect with null path returns structured error JSON.
+            let insp = gram_core_inspect_external_db(ptr::null());
+            let s = CString::from_raw(insp).to_string_lossy().to_string();
+            assert!(s.contains("null path"));
+
+            // Inspect a nonexistent path must not panic and must report ok=false.
+            let bogus = CString::new("Z:/no/such/dir/file.db").unwrap();
+            let insp2 = gram_core_inspect_external_db(bogus.as_ptr());
+            let s2 = CString::from_raw(insp2).to_string_lossy().to_string();
+            assert!(s2.contains("\"ok\":false"), "got: {s2}");
+        }
+    }
+
+    #[test]
+    fn ffi_push_events_rejects_invalid_payload_json() {
+        unsafe {
+            let client = gram_core_client_new(
+                CString::new("https://example.invalid").unwrap().as_ptr(),
+                CString::new("t").unwrap().as_ptr(),
+            );
+            assert!(!client.is_null());
+            let bad = CString::new("{not json").unwrap();
+            let res = gram_core_push_events_json(client, bad.as_ptr());
+            let s = CString::from_raw(res).to_string_lossy().to_string();
+            assert!(s.contains("error"), "got: {s}");
+            gram_core_client_free(client);
+        }
     }
 }
