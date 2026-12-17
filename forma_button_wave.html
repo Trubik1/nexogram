@@ -1,0 +1,1084 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Forma — Material 3 Expressive</title>
+<style>
+  :root {
+    --bg: #0e0f17;
+    --card-bg: rgba(24, 25, 35, 0.88);
+    --card-border: rgba(255, 255, 255, 0.085);
+    --pill-bg: #c9bfff;
+    --pill-hover: #d8cfff;
+    --pill-text: #1c1830;
+    --text-main: #f4f2ff;
+    --text-muted: #9b98b0;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--text-main);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .parallax-scene {
+    position: fixed;
+    inset: -6%;
+    z-index: 0;
+    pointer-events: none;
+    overflow: hidden;
+    background: radial-gradient(circle at 74% 22%, #6e4589 0%, #302a54 35%, #141422 72%, #0e0f17 100%);
+  }
+
+  .parallax-layer {
+    position: absolute;
+    inset: 0;
+    will-change: transform;
+  }
+
+  .sun-glow {
+    position: absolute;
+    right: 20%;
+    top: 11%;
+    width: 250px;
+    height: 250px;
+    border-radius: 50%;
+    background: radial-gradient(circle, #ffe8be 0%, #ffb287 28%, rgba(255, 130, 110, 0.36) 56%, transparent 74%);
+  }
+
+  .stars {
+    opacity: 0.78;
+    background-image:
+      radial-gradient(1.5px 1.5px at 14% 18%, #fff, transparent),
+      radial-gradient(1px 1px at 26% 12%, #d8d4ff, transparent),
+      radial-gradient(1.5px 1.5px at 41% 22%, #fff, transparent),
+      radial-gradient(1px 1px at 56% 9%, #ffdcb8, transparent),
+      radial-gradient(1.5px 1.5px at 84% 14%, #fff, transparent),
+      radial-gradient(1px 1px at 91% 26%, #c8c4ff, transparent),
+      radial-gradient(1.5px 1.5px at 67% 17%, #fff, transparent),
+      radial-gradient(1px 1px at 8% 31%, #fff, transparent);
+  }
+
+  .mountains-svg {
+    position: absolute;
+    left: 0;
+    bottom: 24%;
+    width: 100%;
+    height: 56%;
+  }
+
+  .bottom-fade {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(180deg, rgba(14, 15, 23, 0.04) 0%, rgba(14, 15, 23, 0.56) 44%, #0e0f17 74%);
+  }
+
+  /* Без z-index на .page, чтобы кнопка (z-index: 30) всегда была НАД волной (z-index: 15)! */
+  .page {
+    position: relative;
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 18px 28px 36px;
+  }
+
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 28px;
+    position: relative;
+    z-index: 2;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    font-size: 18px;
+    letter-spacing: -0.02em;
+  }
+
+  .brand-dot {
+    width: 22px;
+    height: 22px;
+    border-radius: 7px;
+    background: linear-gradient(135deg, #c9bfff, #82aaff);
+    box-shadow: 0 0 18px rgba(170, 160, 255, 0.45);
+  }
+
+  .nav-pills {
+    display: flex;
+    gap: 6px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 4px;
+    border-radius: 999px;
+    backdrop-filter: blur(12px);
+  }
+
+  .nav-pill {
+    padding: 6px 16px;
+    border-radius: 999px;
+    font-size: 13px;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .nav-pill.active {
+    background: rgba(201, 191, 255, 0.18);
+    color: var(--text-main);
+  }
+
+  .top-actions { display: flex; gap: 8px; }
+
+  .icon-circle {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+  }
+
+  .svg-ic {
+    width: 15px;
+    height: 15px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.85;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex-shrink: 0;
+  }
+
+  .hero { margin-bottom: 24px; position: relative; z-index: 2; }
+
+  .hero h1 {
+    font-size: clamp(32px, 4.6vw, 52px);
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.06;
+    margin-bottom: 8px;
+  }
+
+  .hero-accent {
+    background: linear-gradient(90deg, #b8abff, #9fc8ff);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+
+  .hero p { font-size: 15px; color: var(--text-muted); }
+
+  .filter-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 20px;
+    position: relative;
+    z-index: 2;
+  }
+
+  .chip {
+    padding: 8px 15px;
+    border-radius: 999px;
+    font-size: 13px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .chip.active {
+    background: var(--pill-bg);
+    color: var(--pill-text);
+    font-weight: 600;
+    border-color: transparent;
+  }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 18px;
+  }
+
+  @media (max-width: 960px) {
+    .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 640px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+
+  .card {
+    position: relative;
+    z-index: 2;
+    background: var(--card-bg);
+    border: 1px solid var(--card-border);
+    border-radius: 24px;
+    padding: 18px 20px;
+    min-height: 196px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    backdrop-filter: blur(18px);
+  }
+
+  .card-action { z-index: auto; }
+
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 14px;
+    font-weight: 600;
+  }
+
+  .heart-ic { opacity: 0.45; }
+
+  .card-body {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .m3-split-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    user-select: none;
+    z-index: 30;
+  }
+
+  .m3-main-btn {
+    position: relative;
+    overflow: hidden;
+    height: 52px;
+    min-width: 144px;
+    padding: 0 26px;
+    border: none;
+    outline: none;
+    cursor: pointer;
+    background: var(--pill-bg);
+    color: var(--pill-text);
+    font-size: 15px;
+    font-weight: 600;
+    border-radius: 26px 10px 10px 26px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    box-shadow: 0 8px 24px rgba(150, 135, 245, 0.28);
+    will-change: transform, border-radius, min-width, padding;
+    transition:
+      transform 0.36s cubic-bezier(0.22, 1.35, 0.36, 1),
+      border-radius 0.38s cubic-bezier(0.32, 1.2, 0.4, 1),
+      min-width 0.38s cubic-bezier(0.32, 1.2, 0.4, 1),
+      padding 0.38s cubic-bezier(0.32, 1.2, 0.4, 1),
+      background 0.25s ease;
+  }
+
+  .m3-btn-content {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    transition: opacity 0.16s ease, transform 0.16s ease;
+  }
+
+  .m3-split-wrap.is-clearing .m3-btn-content {
+    opacity: 0;
+    transform: scale(0.88);
+  }
+
+  .m3-main-btn:hover { background: var(--pill-hover); transform: translateY(-1px) scale(1.015); }
+  .m3-main-btn:active { transform: scale(0.95); }
+
+  .m3-arrow-btn {
+    position: relative;
+    overflow: hidden;
+    width: 52px;
+    height: 52px;
+    border: none;
+    outline: none;
+    cursor: pointer;
+    background: var(--pill-bg);
+    color: var(--pill-text);
+    border-radius: 10px 26px 26px 10px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 8px 24px rgba(150, 135, 245, 0.24);
+    will-change: transform, width, opacity, margin;
+    transition:
+      transform 0.36s cubic-bezier(0.22, 1.35, 0.36, 1),
+      width 0.34s cubic-bezier(0.32, 1.15, 0.4, 1),
+      opacity 0.24s ease,
+      margin 0.34s ease,
+      background 0.25s ease;
+  }
+
+  .m3-arrow-btn:hover { background: var(--pill-hover); transform: translateY(-1px) scale(1.03); }
+  .m3-arrow-btn:active { transform: scale(0.92); }
+
+  .m3-split-wrap.is-compact .m3-arrow-btn {
+    width: 0;
+    opacity: 0;
+    margin-left: -6px;
+    pointer-events: none;
+    transform: scale(0.4);
+  }
+
+  .m3-split-wrap.is-compact .m3-main-btn {
+    border-radius: 26px;
+    min-width: 148px;
+    padding: 0 24px;
+  }
+
+  .m3-split-wrap.is-done .m3-main-btn {
+    min-width: 130px;
+    background: #d5ccff;
+    transform: scale(1.02);
+  }
+
+  .m3-ripple {
+    position: absolute;
+    border-radius: 50%;
+    background: rgba(28, 24, 48, 0.22);
+    transform: scale(0);
+    animation: ripple-anim 0.55s cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
+    pointer-events: none;
+  }
+  @keyframes ripple-anim { to { transform: scale(2.8); opacity: 0; } }
+
+  .m3-spinner {
+    width: 17px;
+    height: 17px;
+    display: none;
+    animation: spin-rot 0.9s linear infinite;
+  }
+  .m3-split-wrap.is-sending .m3-spinner { display: inline-block; }
+  .m3-spinner circle {
+    fill: none;
+    stroke: var(--pill-text);
+    stroke-width: 2.6;
+    stroke-linecap: round;
+    stroke-dasharray: 42;
+    stroke-dashoffset: 14;
+  }
+  @keyframes spin-rot { 100% { transform: rotate(360deg); } }
+
+  .m3-check { width: 18px; height: 18px; display: none; }
+  .m3-split-wrap.is-done .m3-check { display: inline-block; }
+  .m3-check path {
+    fill: none;
+    stroke: var(--pill-text);
+    stroke-width: 2.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    stroke-dasharray: 24;
+    stroke-dashoffset: 24;
+    animation: draw-check 0.34s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+  @keyframes draw-check { to { stroke-dashoffset: 0; } }
+
+  .tabbar-demo {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 12px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.05);
+  }
+  .tab-pill {
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: #92d8be;
+    color: #0e241d;
+    font-size: 13px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .tab-dot {
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.06);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+  }
+
+  .slide-confirm {
+    width: 100%;
+    max-width: 250px;
+    height: 48px;
+    border-radius: 999px;
+    background: rgba(255, 190, 140, 0.14);
+    padding: 4px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .slide-knob {
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    background: #ffbf96;
+    color: #2b180e;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .slide-label { font-size: 13px; color: #e2cfc4; font-weight: 500; }
+
+  .carousel-row {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 2fr 0.7fr 0.7fr 0.7fr;
+    gap: 8px;
+    height: 92px;
+  }
+  .c-item { border-radius: 18px; background: linear-gradient(160deg, #5b4b8a, #ffb085); }
+  .c-item:nth-child(2) { background: linear-gradient(160deg, #4b8f8c, #1f3c4d); }
+  .c-item:nth-child(3) { background: linear-gradient(160deg, #b85d7c, #ffbf96); }
+  .c-item:nth-child(4) { background: linear-gradient(160deg, #4a55a2, #181a2f); }
+
+  .sliders-stack { width: 100%; display: flex; flex-direction: column; gap: 14px; }
+  .slider-track {
+    width: 100%;
+    height: 10px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.1);
+    position: relative;
+  }
+  .slider-fill { height: 100%; border-radius: 999px; }
+  .slider-thumb {
+    position: absolute;
+    top: 50%;
+    width: 6px;
+    height: 20px;
+    border-radius: 4px;
+    background: #fff;
+    transform: translate(-50%, -50%);
+  }
+
+  .player-box { width: 100%; display: flex; align-items: center; gap: 14px; }
+  .album-art {
+    width: 52px;
+    height: 52px;
+    border-radius: 14px;
+    background: radial-gradient(circle at 60% 35%, #ffd29d, #684487 65%, #1d1c33);
+    flex-shrink: 0;
+  }
+  .track-info { flex: 1; }
+  .track-title { font-size: 14px; font-weight: 600; margin-bottom: 3px; }
+  .track-sub { font-size: 12px; color: var(--text-muted); }
+
+  #glWaveCanvas, #dustCanvas {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    pointer-events: none;
+  }
+  #glWaveCanvas { z-index: 15; opacity: 0; }
+  #dustCanvas { z-index: 25; }
+</style>
+</head>
+<body>
+
+<div class="parallax-scene" id="parallaxScene">
+  <div class="parallax-layer stars" data-depth="0.015"></div>
+  <div class="parallax-layer" data-depth="0.03">
+    <div class="sun-glow"></div>
+  </div>
+  <div class="parallax-layer" data-depth="0.05">
+    <svg class="mountains-svg" viewBox="0 0 1440 420" preserveAspectRatio="none">
+      <path d="M0,260 Q180,150 380,235 T780,190 T1180,240 T1440,180 L1440,420 L0,420 Z" fill="#231f3f" opacity="0.85"/>
+      <path d="M0,310 Q240,210 520,285 T1020,245 T1440,295 L1440,420 L0,420 Z" fill="#17162a"/>
+    </svg>
+  </div>
+  <div class="bottom-fade"></div>
+</div>
+
+<canvas id="glWaveCanvas"></canvas>
+<canvas id="dustCanvas"></canvas>
+
+<div class="page" id="pageContent">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <span>Forma</span>
+    </div>
+    <div class="nav-pills">
+      <div class="nav-pill active">Компоненты</div>
+      <div class="nav-pill">
+        <svg class="svg-ic" viewBox="0 0 24 24"><path d="M12 20.5s-7-4.5-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10.5c0 5.5-7 10-7 10z"/></svg>
+        Избранное
+      </div>
+    </div>
+    <div class="top-actions">
+      <div class="icon-circle"><svg class="svg-ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg></div>
+      <div class="icon-circle"><svg class="svg-ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></div>
+      <div class="icon-circle"><svg class="svg-ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></div>
+    </div>
+  </header>
+
+  <section class="hero">
+    <h1><span id="heroBase">Material 3 </span><span class="hero-accent" id="heroAccent">Expressive</span></h1>
+    <p>Интерактивная коллекция компонентов с живыми анимациями</p>
+  </section>
+
+  <div class="filter-row">
+    <div class="chip active"><svg class="svg-ic" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Все</div>
+    <div class="chip"><svg class="svg-ic" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4"/></svg>Действия</div>
+    <div class="chip"><svg class="svg-ic" viewBox="0 0 24 24"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg>Навигация</div>
+    <div class="chip"><svg class="svg-ic" viewBox="0 0 24 24"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="14" y2="17"/></svg>Ввод и выбор</div>
+    <div class="chip"><svg class="svg-ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="7" y1="9" x2="17" y2="9"/><line x1="7" y1="13" x2="13" y2="13"/></svg>Контент</div>
+    <div class="chip"><svg class="svg-ic" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>Диалоги</div>
+  </div>
+
+  <div class="grid" id="cardsGrid">
+    <div class="card card-action">
+      <div class="card-head"><span>Кнопка действия</span><svg class="svg-ic heart-ic" viewBox="0 0 24 24"><path d="M12 20.5s-7-4.5-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10.5c0 5.5-7 10-7 10z"/></svg></div>
+      <div class="card-body">
+        <div class="m3-split-wrap" id="splitWrap">
+          <button class="m3-main-btn" id="mainBtn" type="button">
+            <span class="m3-btn-content">
+              <span id="btnLabel">Отправить</span>
+              <svg class="m3-spinner" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/></svg>
+              <svg class="m3-check" viewBox="0 0 24 24"><path d="M5 12.5 L10 17.5 L19 7.5"/></svg>
+            </span>
+          </button>
+          <button class="m3-arrow-btn" id="arrowBtn" type="button" aria-label="Дополнительно">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M7 17L17 7M9 7h8v8"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span>Таббар</span><svg class="svg-ic heart-ic" viewBox="0 0 24 24"><path d="M12 20.5s-7-4.5-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10.5c0 5.5-7 10-7 10z"/></svg></div>
+      <div class="card-body">
+        <div class="tabbar-demo">
+          <div class="tab-dot"><svg class="svg-ic" viewBox="0 0 24 24"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg></div>
+          <div class="tab-pill"><svg class="svg-ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>Поиск</div>
+          <div class="tab-dot"><svg class="svg-ic" viewBox="0 0 24 24"><path d="M12 20.5s-7-4.5-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10.5c0 5.5-7 10-7 10z"/></svg></div>
+          <div class="tab-dot"><svg class="svg-ic" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg></div>
+          <div class="tab-dot"><svg class="svg-ic" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-6 8-6s8 2 8 6"/></svg></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span>Слайд для подтверждения</span><svg class="svg-ic heart-ic" viewBox="0 0 24 24"><path d="M12 20.5s-7-4.5-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10.5c0 5.5-7 10-7 10z"/></svg></div>
+      <div class="card-body">
+        <div class="slide-confirm">
+          <div class="slide-knob"><svg class="svg-ic" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></div>
+          <span class="slide-label">Сдвиньте вправо</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span>Карусель</span><svg class="svg-ic heart-ic" viewBox="0 0 24 24"><path d="M12 20.5s-7-4.5-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10.5c0 5.5-7 10-7 10z"/></svg></div>
+      <div class="card-body">
+        <div class="carousel-row">
+          <div class="c-item"></div>
+          <div class="c-item"></div>
+          <div class="c-item"></div>
+          <div class="c-item"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span>Слайдеры</span><svg class="svg-ic heart-ic" viewBox="0 0 24 24"><path d="M12 20.5s-7-4.5-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10.5c0 5.5-7 10-7 10z"/></svg></div>
+      <div class="card-body">
+        <div class="sliders-stack">
+          <div class="slider-track">
+            <div class="slider-fill" style="width:65%;background:#b8abff;"></div>
+            <div class="slider-thumb" style="left:65%;"></div>
+          </div>
+          <div class="slider-track">
+            <div class="slider-fill" style="width:45%;background:#92d8be;"></div>
+            <div class="slider-thumb" style="left:45%;"></div>
+          </div>
+          <div class="slider-track">
+            <div class="slider-fill" style="width:78%;background:#ffbf96;"></div>
+            <div class="slider-thumb" style="left:78%;"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span>Музыкальный плеер</span><svg class="svg-ic heart-ic" viewBox="0 0 24 24"><path d="M12 20.5s-7-4.5-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10.5c0 5.5-7 10-7 10z"/></svg></div>
+      <div class="card-body">
+        <div class="player-box">
+          <div class="album-art"></div>
+          <div class="track-info">
+            <div class="track-title">Лиловый закат</div>
+            <div class="track-sub">Ambient • Forma</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const splitWrap = document.getElementById('splitWrap');
+  const mainBtn = document.getElementById('mainBtn');
+  const arrowBtn = document.getElementById('arrowBtn');
+  const btnLabel = document.getElementById('btnLabel');
+  const layers = Array.from(document.querySelectorAll('.parallax-layer'));
+
+  let targetX = 0, targetY = 0;
+  let curX = 0, curY = 0;
+  let waveActive = false;
+
+  window.addEventListener('pointermove', (e) => {
+    targetX = (e.clientX / window.innerWidth - 0.5) * 2;
+    targetY = (e.clientY / window.innerHeight - 0.5) * 2;
+  }, { passive: true });
+
+  const glCanvas = document.getElementById('glWaveCanvas');
+  const gl = glCanvas.getContext('webgl2', { alpha: true, premultipliedAlpha: false })
+          || glCanvas.getContext('webgl', { alpha: true, premultipliedAlpha: false });
+
+  const dustCanvas = document.getElementById('dustCanvas');
+  const dustCtx = dustCanvas.getContext('2d');
+
+  const snapCanvas = document.createElement('canvas');
+  const snapCtx = snapCanvas.getContext('2d');
+  const blurCanvas = document.createElement('canvas');
+  const blurCtx = blurCanvas.getContext('2d');
+
+  let program = null, sharpTex = null, blurTex = null;
+  let uSharp, uBlur, uOrigin, uTime, uRes, uMaxR, uDpr;
+
+  if (gl) {
+    const vsSrc = `
+      attribute vec2 aPos;
+      varying vec2 vUv;
+      void main() {
+        vUv = aPos * 0.5 + 0.5;
+        vUv.y = 1.0 - vUv.y;
+        gl_Position = vec4(aPos, 0.0, 1.0);
+      }
+    `;
+    // Альфа ТОЛЬКО там, где волна/дымка -> вне волны виден 100% живой чёткий DOM без единого пропавшего элемента!
+    const fsSrc = `
+      precision highp float;
+      varying vec2 vUv;
+      uniform sampler2D uSharp;
+      uniform sampler2D uBlur;
+      uniform vec2 uRes;
+      uniform vec2 uOrigin;
+      uniform float uTime;
+      uniform float uMaxR;
+      uniform float uDpr;
+
+      void main() {
+        vec2 px = vUv * uRes;
+        vec2 diff = px - uOrigin;
+        float dist = length(diff);
+        vec2 dir = dist > 0.001 ? diff / dist : vec2(0.0);
+
+        float ease = 1.0 - pow(1.0 - uTime, 2.25);
+        float radius = (24.0 * uDpr) + ease * uMaxR;
+        float halfW = (130.0 + ease * 150.0) * uDpr;
+
+        float d = (dist - radius) / halfW;
+        float ring = exp(-d * d * 2.1);
+        float fade = pow(1.0 - uTime, 1.15);
+        float strength = ring * fade;
+
+        float insideMask = smoothstep(radius + halfW * 0.15, radius - halfW * 0.7, dist) * pow(1.0 - uTime, 1.45);
+        float outAlpha = clamp(strength * 1.35 + insideMask * 0.35, 0.0, 1.0) * smoothstep(1.0, 0.85, uTime);
+        if (outAlpha < 0.004) {
+          gl_FragColor = vec4(0.0);
+          return;
+        }
+
+        float slope = -d * ring;
+        float refractPx = slope * (42.0 * uDpr) * fade;
+        vec2 refractUv = clamp(vUv + (dir * refractPx) / uRes, 0.002, 0.998);
+        vec2 disp = (dir * (abs(slope) * 2.0 * uDpr * fade)) / uRes;
+
+        vec3 sharpCol = vec3(
+          texture2D(uSharp, clamp(refractUv + disp, 0.002, 0.998)).r,
+          texture2D(uSharp, refractUv).g,
+          texture2D(uSharp, clamp(refractUv - disp, 0.002, 0.998)).b
+        );
+        vec3 blurCol = texture2D(uBlur, refractUv).rgb;
+
+        float blurMix = clamp(strength * 1.15 + insideMask * 0.12, 0.0, 1.0);
+        vec3 col = mix(sharpCol, blurCol, blurMix);
+
+        col = mix(col, vec3(0.06, 0.13, 0.30), insideMask * 0.32);
+        col = mix(col, col * vec3(0.90, 0.96, 1.16) + vec3(0.08, 0.17, 0.38), strength * 0.55);
+        col += vec3(0.75, 0.85, 1.0) * pow(ring, 2.4) * fade * 0.16;
+
+        gl_FragColor = vec4(col, outAlpha);
+      }
+    `;
+
+    function compile(type, src) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      return s;
+    }
+
+    program = gl.createProgram();
+    gl.attachShader(program, compile(gl.VERTEX_SHADER, vsSrc));
+    gl.attachShader(program, compile(gl.FRAGMENT_SHADER, fsSrc));
+    gl.linkProgram(program);
+    gl.useProgram(program);
+
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+    const aPos = gl.getAttribLocation(program, 'aPos');
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+    function makeTex() {
+      const t = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      return t;
+    }
+
+    sharpTex = makeTex();
+    blurTex = makeTex();
+
+    uSharp = gl.getUniformLocation(program, 'uSharp');
+    uBlur = gl.getUniformLocation(program, 'uBlur');
+    uOrigin = gl.getUniformLocation(program, 'uOrigin');
+    uTime = gl.getUniformLocation(program, 'uTime');
+    uRes = gl.getUniformLocation(program, 'uRes');
+    uMaxR = gl.getUniformLocation(program, 'uMaxR');
+    uDpr = gl.getUniformLocation(program, 'uDpr');
+  }
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.floor(window.innerWidth * dpr);
+    const h = Math.floor(window.innerHeight * dpr);
+    glCanvas.width = w;
+    glCanvas.height = h;
+    dustCanvas.width = w;
+    dustCanvas.height = h;
+    snapCanvas.width = w;
+    snapCanvas.height = h;
+    blurCanvas.width = Math.max(1, Math.floor(w * 0.5));
+    blurCanvas.height = Math.max(1, Math.floor(h * 0.5));
+    if (gl) gl.viewport(0, 0, w, h);
+  }
+  resize();
+  window.addEventListener('resize', resize, { passive: true });
+
+  function drawTextExact(ctx, el, customColor) {
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    ctx.save();
+    ctx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = customColor || cs.color;
+    const padL = parseFloat(cs.paddingLeft) || 0;
+    ctx.fillText(el.textContent.trim(), r.left + padL, r.top + r.height / 2);
+    ctx.restore();
+  }
+
+  function captureSceneSnapshot() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const W = window.innerWidth;
+    const H = window.innerHeight;
+    snapCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const bgGrad = snapCtx.createRadialGradient(W * 0.74, H * 0.22, 20, W * 0.74, H * 0.22, Math.max(W, H) * 0.85);
+    bgGrad.addColorStop(0, '#6e4589');
+    bgGrad.addColorStop(0.35, '#302a54');
+    bgGrad.addColorStop(0.72, '#141422');
+    bgGrad.addColorStop(1, '#0e0f17');
+    snapCtx.fillStyle = bgGrad;
+    snapCtx.fillRect(0, 0, W, H);
+
+    const sx = W * 0.78 - curX * 18;
+    const sy = H * 0.20 - curY * 12;
+    const sunGrad = snapCtx.createRadialGradient(sx, sy, 10, sx, sy, 125);
+    sunGrad.addColorStop(0, '#ffe8be');
+    sunGrad.addColorStop(0.35, 'rgba(255,178,135,0.72)');
+    sunGrad.addColorStop(1, 'rgba(255,130,110,0)');
+    snapCtx.fillStyle = sunGrad;
+    snapCtx.beginPath();
+    snapCtx.arc(sx, sy, 125, 0, Math.PI * 2);
+    snapCtx.fill();
+
+    snapCtx.fillStyle = 'rgba(35,31,63,0.85)';
+    snapCtx.beginPath();
+    snapCtx.moveTo(0, H * 0.42);
+    snapCtx.quadraticCurveTo(W * 0.25, H * 0.28, W * 0.52, H * 0.37);
+    snapCtx.quadraticCurveTo(W * 0.78, H * 0.30, W, H * 0.36);
+    snapCtx.lineTo(W, H);
+    snapCtx.lineTo(0, H);
+    snapCtx.fill();
+
+    snapCtx.fillStyle = '#17162a';
+    snapCtx.beginPath();
+    snapCtx.moveTo(0, H * 0.48);
+    snapCtx.quadraticCurveTo(W * 0.28, H * 0.36, W * 0.56, H * 0.44);
+    snapCtx.quadraticCurveTo(W * 0.80, H * 0.38, W, H * 0.46);
+    snapCtx.lineTo(W, H);
+    snapCtx.lineTo(0, H);
+    snapCtx.fill();
+
+    const fadeGrad = snapCtx.createLinearGradient(0, 0, 0, H);
+    fadeGrad.addColorStop(0, 'rgba(14,15,23,0.04)');
+    fadeGrad.addColorStop(0.44, 'rgba(14,15,23,0.56)');
+    fadeGrad.addColorStop(0.74, '#0e0f17');
+    snapCtx.fillStyle = fadeGrad;
+    snapCtx.fillRect(0, 0, W, H);
+
+    drawTextExact(snapCtx, document.getElementById('heroBase'), '#f4f2ff');
+    const hAcc = document.getElementById('heroAccent');
+    if (hAcc) {
+      const r = hAcc.getBoundingClientRect();
+      const g = snapCtx.createLinearGradient(r.left, 0, r.right, 0);
+      g.addColorStop(0, '#b8abff');
+      g.addColorStop(1, '#9fc8ff');
+      drawTextExact(snapCtx, hAcc, g);
+    }
+    drawTextExact(snapCtx, document.querySelector('.hero p'));
+
+    document.querySelectorAll('.chip').forEach((chip) => {
+      const r = chip.getBoundingClientRect();
+      const active = chip.classList.contains('active');
+      snapCtx.fillStyle = active ? '#c9bfff' : 'rgba(255,255,255,0.05)';
+      snapCtx.beginPath();
+      snapCtx.roundRect(r.left, r.top, r.width, r.height, 999);
+      snapCtx.fill();
+    });
+
+    document.querySelectorAll('.card').forEach((card) => {
+      const r = card.getBoundingClientRect();
+      snapCtx.fillStyle = 'rgba(24, 25, 35, 0.88)';
+      snapCtx.strokeStyle = 'rgba(255, 255, 255, 0.085)';
+      snapCtx.lineWidth = 1;
+      snapCtx.beginPath();
+      snapCtx.roundRect(r.left, r.top, r.width, r.height, 24);
+      snapCtx.fill();
+      snapCtx.stroke();
+      drawTextExact(snapCtx, card.querySelector('.card-head span'));
+    });
+
+    const tabPill = document.querySelector('.tab-pill');
+    if (tabPill) {
+      const r = tabPill.getBoundingClientRect();
+      snapCtx.fillStyle = '#92d8be';
+      snapCtx.beginPath();
+      snapCtx.roundRect(r.left, r.top, r.width, r.height, 999);
+      snapCtx.fill();
+    }
+    const carColors = ['#8a6ea8', '#33626b', '#d98c88', '#313a6e'];
+    document.querySelectorAll('.c-item').forEach((ci, idx) => {
+      const r = ci.getBoundingClientRect();
+      snapCtx.fillStyle = carColors[idx % carColors.length];
+      snapCtx.beginPath();
+      snapCtx.roundRect(r.left, r.top, r.width, r.height, 18);
+      snapCtx.fill();
+    });
+
+    blurCtx.save();
+    blurCtx.clearRect(0, 0, blurCanvas.width, blurCanvas.height);
+    blurCtx.filter = 'blur(14px)';
+    blurCtx.drawImage(snapCanvas, 0, 0, blurCanvas.width, blurCanvas.height);
+    blurCtx.restore();
+
+    if (gl && sharpTex && blurTex) {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, sharpTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, snapCanvas);
+
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, blurTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, blurCanvas);
+
+      gl.uniform1i(uSharp, 0);
+      gl.uniform1i(uBlur, 1);
+    }
+  }
+
+  const particles = [];
+  function spawnStardust(cx, cy) {
+    for (let i = 0; i < 140; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const speed = 1.0 + Math.random() * 4.5;
+      const startR = 20 + Math.random() * 85;
+      particles.push({
+        x: cx + Math.cos(angle) * startR,
+        y: cy + Math.sin(angle) * startR,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        size: 0.6 + Math.random() * 1.4,
+        life: 0,
+        maxLife: 800 + Math.random() * 750,
+        tint: Math.random() > 0.3 ? '220, 232, 255' : '175, 165, 255'
+      });
+    }
+  }
+
+  let activeWave = null;
+  function launchShockwave(x, y) {
+    captureSceneSnapshot();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const ox = x * dpr;
+    const oy = y * dpr;
+    const maxR = Math.hypot(
+      Math.max(ox, glCanvas.width - ox),
+      Math.max(oy, glCanvas.height - oy)
+    ) + 260 * dpr;
+
+    waveActive = true;
+    activeWave = { ox, oy, maxR, dpr, start: performance.now(), duration: 1300 };
+    glCanvas.style.opacity = '1';
+    spawnStardust(x, y);
+  }
+
+  function addRipple(btn, e) {
+    const rect = btn.getBoundingClientRect();
+    const size = Math.max(rect.width, rect.height);
+    const span = document.createElement('span');
+    span.className = 'm3-ripple';
+    span.style.width = span.style.height = size + 'px';
+    const x = (e ? e.clientX - rect.left : rect.width / 2) - size / 2;
+    const y = (e ? e.clientY - rect.top : rect.height / 2) - size / 2;
+    span.style.left = x + 'px';
+    span.style.top = y + 'px';
+    btn.appendChild(span);
+    setTimeout(() => span.remove(), 600);
+  }
+
+  let busy = false;
+  function triggerSequence(e) {
+    addRipple(mainBtn, e);
+    if (busy) return;
+    busy = true;
+
+    splitWrap.classList.add('is-compact', 'is-sending');
+    btnLabel.textContent = 'Отправка';
+
+    setTimeout(() => {
+      splitWrap.classList.remove('is-sending');
+      splitWrap.classList.add('is-done');
+      btnLabel.textContent = 'Готово';
+
+      const rect = mainBtn.getBoundingClientRect();
+      launchShockwave(rect.left + rect.width / 2, rect.top + rect.height / 2);
+
+      setTimeout(() => {
+        splitWrap.classList.add('is-clearing');
+        setTimeout(() => {
+          splitWrap.classList.remove('is-done', 'is-compact', 'is-clearing');
+          btnLabel.textContent = 'Отправить';
+          busy = false;
+        }, 200);
+      }, 1450);
+    }, 1050);
+  }
+
+  mainBtn.addEventListener('click', triggerSequence);
+  arrowBtn.addEventListener('click', (e) => {
+    addRipple(arrowBtn, e);
+    triggerSequence(null);
+  });
+
+  let lastNow = performance.now();
+  function tick(now) {
+    const dt = Math.min(32, now - lastNow);
+    lastNow = now;
+
+    if (!waveActive) {
+      curX += (targetX - curX) * 0.08;
+      curY += (targetY - curY) * 0.08;
+      for (let i = 0; i < layers.length; i++) {
+        const depth = parseFloat(layers[i].dataset.depth || '0.02');
+        layers[i].style.transform = `translate3d(${(-curX * depth * 600).toFixed(2)}px, ${(-curY * depth * 400).toFixed(2)}px, 0)`;
+      }
+    }
+
+    if (activeWave && gl && program) {
+      const t = (now - activeWave.start) / activeWave.duration;
+      if (t >= 1) {
+        activeWave = null;
+        waveActive = false;
+        glCanvas.style.opacity = '0';
+      } else {
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.uniform2f(uRes, glCanvas.width, glCanvas.height);
+        gl.uniform2f(uOrigin, activeWave.ox, activeWave.oy);
+        gl.uniform1f(uTime, t);
+        gl.uniform1f(uMaxR, activeWave.maxR);
+        gl.uniform1f(uDpr, activeWave.dpr);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+    }
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    dustCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    dustCtx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life += dt;
+      if (p.life >= p.maxLife) {
+        particles.splice(i, 1);
+        continue;
+      }
+      const k = p.life / p.maxLife;
+      p.x += p.vx * (1 - k * 0.65);
+      p.y += p.vy * (1 - k * 0.65);
+      const a = Math.sin(k * Math.PI) * (1 - k * 0.25);
+      dustCtx.fillStyle = `rgba(${p.tint}, ${a.toFixed(3)})`;
+      dustCtx.beginPath();
+      dustCtx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+      dustCtx.fill();
+    }
+
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
