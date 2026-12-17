@@ -485,6 +485,95 @@ async fn sync_now(state: State<'_, SharedState>) -> Result<SyncOutcome, String> 
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{merge_archived_event, InnerState};
+    use crate::config::ClientConfig;
+    use chrono::TimeZone;
+    use gram_protocol::{ArchivedMessageEvent, MessageEventKind};
+
+    fn state() -> InnerState {
+        InnerState {
+            config: ClientConfig::default(),
+            client: None,
+            login_token: None,
+            password_token: None,
+            chats: Default::default(),
+            archived_by_chat: Default::default(),
+            live_cache: Default::default(),
+            watcher_started: false,
+        }
+    }
+
+    fn event(kind: MessageEventKind, chat_id: i64, message_id: i32, text: &str) -> ArchivedMessageEvent {
+        let when = chrono::Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap();
+        ArchivedMessageEvent {
+            seq: 1,
+            chat_id,
+            message_id,
+            sender_id: 7,
+            kind,
+            text: text.to_string(),
+            new_text: None,
+            vault_media: None,
+            message_date: when,
+            observed_at: when,
+        }
+    }
+
+    #[test]
+    fn merge_deleted_event_pushes_ui_message() {
+        let mut s = state();
+        merge_archived_event(&mut s, event(MessageEventKind::Deleted, 100, 5, "hi"));
+        assert_eq!(s.archived_by_chat[&100].len(), 1);
+        let m = &s.archived_by_chat[&100][0];
+        assert_eq!(m.id, 5);
+        assert_eq!(m.text, "hi");
+        assert_eq!(m.status, "deleted");
+        assert!(m.new_text.is_none());
+        assert_eq!(m.date, "12:00");
+    }
+
+    #[test]
+    fn merge_edited_event_sets_new_text_field() {
+        let mut e = event(MessageEventKind::Edited, 100, 6, "old");
+        e.new_text = Some("new".into());
+        let mut s = state();
+        merge_archived_event(&mut s, e);
+        let m = &s.archived_by_chat[&100][0];
+        assert_eq!(m.status, "edited");
+        assert_eq!(m.text, "old");
+        assert_eq!(m.new_text.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn merge_deduplicates_identical_events() {
+        let mut s = state();
+        merge_archived_event(&mut s, event(MessageEventKind::Deleted, 1, 2, "x"));
+        merge_archived_event(&mut s, event(MessageEventKind::Deleted, 1, 2, "x"));
+        assert_eq!(s.archived_by_chat[&1].len(), 1);
+    }
+
+    #[test]
+    fn same_message_id_different_text_is_kept() {
+        // Two different snapshots of one message are both worth keeping.
+        let mut s = state();
+        merge_archived_event(&mut s, event(MessageEventKind::Deleted, 1, 2, "first"));
+        merge_archived_event(&mut s, event(MessageEventKind::Deleted, 1, 2, "second"));
+        assert_eq!(s.archived_by_chat[&1].len(), 2);
+    }
+
+    #[test]
+    fn events_for_unrelated_chats_do_not_interfere() {
+        let mut s = state();
+        merge_archived_event(&mut s, event(MessageEventKind::Deleted, 1, 2, "a"));
+        merge_archived_event(&mut s, event(MessageEventKind::Deleted, 2, 2, "b"));
+        assert_eq!(s.archived_by_chat[&1][0].text, "a");
+        assert_eq!(s.archived_by_chat[&2][0].text, "b");
+        assert_eq!(s.archived_by_chat.len(), 2);
+    }
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
