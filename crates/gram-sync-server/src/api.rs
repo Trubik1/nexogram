@@ -3547,6 +3547,182 @@ mod tests {
         assert_eq!(body[0]["title"], "Test Chat");
         assert_eq!(body[0]["is_excluded"], true);
     }
+
+    #[tokio::test]
+    async fn always_online_roundtrip_and_expiry_reset() {
+        let db = SyncDb::connect("sqlite::memory:").await.unwrap();
+        let (tx, _) = broadcast::channel(4);
+        let (status_tx, _) = broadcast::channel(4);
+        let state = AppState::new(
+            db,
+            "super-secret".to_string(),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            status_tx,
+        );
+        let app = build_router(state);
+
+        // 1. Default state is disabled
+        let r0 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/always-online")
+                    .header("Authorization", "Bearer super-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r0.status(), StatusCode::OK);
+        let j0: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r0.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(j0["enabled"], false);
+        assert_eq!(j0["until_ms"], 0);
+
+        // 2. Enable with future deadline
+        let future_ms = chrono::Utc::now().timestamp_millis() + 60_000;
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/always-online")
+                    .header("Authorization", "Bearer super-secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"enabled":true,"until_ms":{future_ms}}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/always-online")
+                    .header("Authorization", "Bearer super-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let j2: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r2.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(j2["enabled"], true);
+        assert_eq!(j2["until_ms"], future_ms);
+
+        // 3. Past deadline auto-resets on GET
+        let past_ms = chrono::Utc::now().timestamp_millis() - 5_000;
+        let r3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/always-online")
+                    .header("Authorization", "Bearer super-secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"enabled":true,"until_ms":{past_ms}}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+
+        let r4 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/always-online")
+                    .header("Authorization", "Bearer super-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let j4: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r4.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(j4["enabled"], false);
+        assert_eq!(j4["until_ms"], 0);
+
+        // 4. Indefinite mode (until_ms == 0) stays active until explicitly disabled
+        let r5 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/always-online")
+                    .header("Authorization", "Bearer super-secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"enabled":true,"until_ms":0}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r5.status(), StatusCode::OK);
+
+        let r6 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/always-online")
+                    .header("Authorization", "Bearer super-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let j6: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r6.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(j6["enabled"], true);
+        assert_eq!(j6["until_ms"], 0);
+
+        let r7 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/always-online")
+                    .header("Authorization", "Bearer super-secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"enabled":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r7.status(), StatusCode::OK);
+
+        let r8 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/always-online")
+                    .header("Authorization", "Bearer super-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let j8: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r8.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(j8["enabled"], false);
+        assert_eq!(j8["until_ms"], 0);
+    }
 }
 
 #[cfg(test)]
