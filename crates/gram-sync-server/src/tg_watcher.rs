@@ -839,6 +839,17 @@ async fn handle_auto_reply_rules(
             continue;
         }
 
+        let claimed = match db.try_claim_auto_reply(rule.id, rule.one_shot, now).await {
+            Ok(ok) => ok,
+            Err(err) => {
+                warn!(?err, rule_id = rule.id, chat_id, "Auto-reply claim failed");
+                continue;
+            }
+        };
+        if !claimed {
+            continue;
+        }
+
         let delay = rule.delay_sec.clamp(0, 60) as u64;
         if rule.send_typing && delay > 0 {
             let peer = chat.pack().to_input_peer();
@@ -855,9 +866,11 @@ async fn handle_auto_reply_rules(
         }
         if let Err(err) = client.send_message(&chat, rule.reply_text.clone()).await {
             warn!(?err, rule_id = rule.id, chat_id, "Auto-reply send_message failed");
+            let _ = db
+                .release_auto_reply_claim(rule.id, rule.one_shot, rule.last_triggered_at)
+                .await;
             continue;
         }
-        let _ = db.mark_auto_reply_triggered(rule.id, rule.one_shot, chrono::Utc::now().timestamp()).await;
         info!(rule_id = rule.id, chat_id, one_shot = rule.one_shot, "Sent 24/7 auto-reply");
         break;
     }
