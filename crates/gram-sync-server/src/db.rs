@@ -880,21 +880,42 @@ impl SyncDb {
         Ok(res.rows_affected() > 0)
     }
 
-    pub async fn mark_auto_reply_triggered(&self, id: i64, one_shot: bool, now_unix: i64) -> Result<()> {
-        if one_shot {
+    pub async fn try_claim_auto_reply(&self, id: i64, one_shot: bool, now_unix: i64) -> Result<bool> {
+        let res = if one_shot {
             sqlx::query(
-                "UPDATE auto_reply_rules SET enabled = 0, triggered_count = triggered_count + 1, last_triggered_at = ?2 WHERE id = ?1",
+                "UPDATE auto_reply_rules SET enabled = 0, triggered_count = triggered_count + 1, last_triggered_at = ?2 WHERE id = ?1 AND enabled = 1",
             )
             .bind(id)
             .bind(now_unix)
             .execute(&self.pool)
-            .await?;
+            .await?
         } else {
             sqlx::query(
-                "UPDATE auto_reply_rules SET triggered_count = triggered_count + 1, last_triggered_at = ?2 WHERE id = ?1",
+                "UPDATE auto_reply_rules SET triggered_count = triggered_count + 1, last_triggered_at = ?2 WHERE id = ?1 AND enabled = 1 AND (?2 - last_triggered_at) >= 60",
             )
             .bind(id)
             .bind(now_unix)
+            .execute(&self.pool)
+            .await?
+        };
+        Ok(res.rows_affected() == 1)
+    }
+
+    pub async fn release_auto_reply_claim(&self, id: i64, one_shot: bool, prev_last_triggered_at: i64) -> Result<()> {
+        if one_shot {
+            sqlx::query(
+                "UPDATE auto_reply_rules SET enabled = 1, triggered_count = MAX(0, triggered_count - 1), last_triggered_at = ?2 WHERE id = ?1",
+            )
+            .bind(id)
+            .bind(prev_last_triggered_at)
+            .execute(&self.pool)
+            .await?;
+        } else {
+            sqlx::query(
+                "UPDATE auto_reply_rules SET triggered_count = MAX(0, triggered_count - 1), last_triggered_at = ?2 WHERE id = ?1",
+            )
+            .bind(id)
+            .bind(prev_last_triggered_at)
             .execute(&self.pool)
             .await?;
         }
@@ -1873,5 +1894,27 @@ mod tests {
         db.set_kv("device", "phone").await.unwrap();
         assert_eq!(db.get_kv("device").await.unwrap().as_deref(), Some("phone"));
         assert_eq!(db.get_kv("other").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn auto_reply_claim_prevents_double_send_and_releases_on_error() {
+        let db = memory_db().await;
+        let one_shot_id = db
+            .create_auto_reply_rule(42, "Test", "hi", "hello", true, false, 4, true, 0)
+            .await
+            .unwrap();
+        assert!(db.try_claim_auto_reply(one_shot_id, true, 1000).await.unwrap());
+        assert!(!db.try_claim_auto_reply(one_shot_id, true, 1001).await.unwrap());
+
+        db.release_auto_reply_claim(one_shot_id, true, 0).await.unwrap();
+        assert!(db.try_claim_auto_reply(one_shot_id, true, 1002).await.unwrap());
+
+        let repeat_id = db
+            .create_auto_reply_rule(42, "Repeat", "", "ok", false, false, 4, true, 0)
+            .await
+            .unwrap();
+        assert!(db.try_claim_auto_reply(repeat_id, false, 1000).await.unwrap());
+        assert!(!db.try_claim_auto_reply(repeat_id, false, 1030).await.unwrap());
+        assert!(db.try_claim_auto_reply(repeat_id, false, 1060).await.unwrap());
     }
 }
