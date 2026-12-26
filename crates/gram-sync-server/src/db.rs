@@ -832,6 +832,7 @@ impl SyncDb {
             .collect())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_auto_reply_rule(
         &self,
         target_chat_id: i64,

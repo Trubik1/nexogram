@@ -12,7 +12,7 @@ use axum::{
     Json, Router,
 };
 use gram_protocol::{
-    ArchivedMessageEvent, HealthResponse, PushEventsRequest, PushEventsResponse, SyncResponse,
+    ArchivedMessageEvent, PushEventsRequest, PushEventsResponse, SyncResponse,
 };
 use serde::Deserialize;
 use std::{
@@ -329,10 +329,11 @@ async fn security_middleware(
     }
 
     let mut resp = next.run(req).await;
-    if is_login && resp.status() == StatusCode::UNAUTHORIZED {
-        if state.rate_limiter.record_failure(&ip) {
-            *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
-        }
+    if is_login
+        && resp.status() == StatusCode::UNAUTHORIZED
+        && state.rate_limiter.record_failure(&ip)
+    {
+        *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
     }
     attach_security_headers(&mut resp);
     resp

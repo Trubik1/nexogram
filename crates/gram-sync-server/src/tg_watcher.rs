@@ -18,6 +18,7 @@ use tokio::sync::{broadcast, Notify};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
+#[allow(clippy::large_enum_variant)]
 pub enum PendingWebAuthStep {
     Code(grammers_client::types::LoginToken),
     Password(grammers_client::types::PasswordToken),
@@ -505,6 +506,7 @@ pub async fn run_multi_watcher(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_watcher_for_account(
     cfg: ServerConfig,
     db: SyncDb,
