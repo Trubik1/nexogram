@@ -1,33 +1,232 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use gram_protocol::{ArchivedMessageEvent, MessageEventKind, PushEventItem, VaultMediaRef};
-use sqlx::{sqlite::SqlitePoolOptions, Row, SqlitePool};
+use sqlx::{any::AnyPoolOptions, AnyPool, Row};
 
 #[derive(Clone)]
 pub struct SyncDb {
-    pool: SqlitePool,
+    pool: AnyPool,
+    is_postgres: bool,
+}
+
+fn rewrite_placeholders(is_pg: bool, sql: &str) -> String {
+    if !is_pg {
+        return sql.to_string();
+    }
+    let mut out = String::with_capacity(sql.len() + 16);
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut auto_idx = 1usize;
+    let mut in_single_quote = false;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if ch == '\'' {
+            in_single_quote = !in_single_quote;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_single_quote && ch == '?' {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 {
+                out.push('$');
+                out.push_str(&sql[i + 1..j]);
+                i = j;
+            } else {
+                out.push('$');
+                out.push_str(&auto_idx.to_string());
+                auto_idx += 1;
+                i += 1;
+            }
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
 }
 
 impl SyncDb {
+    pub fn sql(&self, query: &str) -> String {
+        rewrite_placeholders(self.is_postgres, query)
+    }
+
     pub async fn connect(database_url: &str) -> Result<Self> {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(5)
-            .connect(database_url)
+        sqlx::any::install_default_drivers();
+        let trimmed = database_url.trim();
+        let is_postgres =
+            trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://");
+        let is_memory_sqlite = !is_postgres && trimmed.contains(":memory:");
+
+        let pool = AnyPoolOptions::new()
+            .max_connections(if is_postgres {
+                8
+            } else if is_memory_sqlite {
+                1
+            } else {
+                5
+            })
+            .connect(trimmed)
             .await?;
 
-        sqlx::query("PRAGMA journal_mode = WAL;")
-            .execute(&pool)
-            .await?;
-        sqlx::query("PRAGMA busy_timeout = 5000;")
-            .execute(&pool)
-            .await?;
+        if !is_postgres {
+            sqlx::query("PRAGMA journal_mode = WAL;")
+                .execute(&pool)
+                .await?;
+            sqlx::query("PRAGMA busy_timeout = 5000;")
+                .execute(&pool)
+                .await?;
+        }
 
-        let db = Self { pool };
+        let db = Self { pool, is_postgres };
         db.migrate().await?;
         Ok(db)
     }
 
     async fn migrate(&self) -> Result<()> {
+        if self.is_postgres {
+            let stmts = [
+                r#"
+                CREATE TABLE IF NOT EXISTS scheduled_online_tasks (
+                    id BIGSERIAL PRIMARY KEY,
+                    execute_at_unix BIGINT NOT NULL,
+                    duration_sec BIGINT NOT NULL DEFAULT 15,
+                    label TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending'
+                );
+                "#,
+                r#"
+                CREATE TABLE IF NOT EXISTS cached_messages (
+                    chat_id BIGINT NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    sender_id BIGINT NOT NULL,
+                    text TEXT NOT NULL,
+                    vault_chat_id BIGINT,
+                    vault_message_id INTEGER,
+                    media_kind TEXT,
+                    file_name TEXT,
+                    message_date TEXT NOT NULL,
+                    PRIMARY KEY (chat_id, message_id)
+                );
+                "#,
+                r#"
+                CREATE TABLE IF NOT EXISTS fake_notifications (
+                    id BIGSERIAL PRIMARY KEY,
+                    sender_name TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    avatar_base64 TEXT NOT NULL DEFAULT '',
+                    trigger_at_unix BIGINT NOT NULL,
+                    fired_desktop BIGINT NOT NULL DEFAULT 0,
+                    fired_web BIGINT NOT NULL DEFAULT 0,
+                    created_at BIGINT NOT NULL
+                );
+                "#,
+                r#"
+                CREATE TABLE IF NOT EXISTS kv_store (
+                    k TEXT PRIMARY KEY,
+                    v TEXT NOT NULL
+                );
+                "#,
+                r#"
+                CREATE TABLE IF NOT EXISTS message_media (
+                    chat_id BIGINT NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    media_blob BYTEA NOT NULL,
+                    created_at BIGINT NOT NULL,
+                    PRIMARY KEY (chat_id, message_id)
+                );
+                "#,
+                r#"
+                CREATE TABLE IF NOT EXISTS archived_events (
+                    seq BIGSERIAL PRIMARY KEY,
+                    chat_id BIGINT NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    sender_id BIGINT NOT NULL,
+                    kind TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    new_text TEXT,
+                    vault_chat_id BIGINT,
+                    vault_message_id INTEGER,
+                    media_kind TEXT,
+                    file_name TEXT,
+                    message_date TEXT NOT NULL,
+                    observed_at TEXT NOT NULL
+                );
+                "#,
+                r#"
+                CREATE INDEX IF NOT EXISTS idx_archived_events_seq
+                ON archived_events (seq);
+                "#,
+                r#"
+                CREATE TABLE IF NOT EXISTS tg_accounts (
+                    id BIGSERIAL PRIMARY KEY,
+                    user_id BIGINT NOT NULL DEFAULT 0,
+                    phone TEXT NOT NULL DEFAULT '',
+                    username TEXT NOT NULL DEFAULT '',
+                    full_name TEXT NOT NULL DEFAULT '',
+                    session_b64 TEXT NOT NULL,
+                    is_active BIGINT NOT NULL DEFAULT 1,
+                    created_at BIGINT NOT NULL
+                );
+                "#,
+                r#"
+                CREATE TABLE IF NOT EXISTS tracked_users (
+                    user_id BIGINT PRIMARY KEY,
+                    label TEXT NOT NULL DEFAULT ''
+                );
+                "#,
+                r#"
+                CREATE TABLE IF NOT EXISTS user_status_events (
+                    id BIGSERIAL PRIMARY KEY,
+                    user_id BIGINT NOT NULL,
+                    status TEXT NOT NULL,
+                    observed_at_unix BIGINT NOT NULL
+                );
+                "#,
+                r#"
+                CREATE TABLE IF NOT EXISTS chat_metadata (
+                    chat_id BIGINT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    username TEXT NOT NULL DEFAULT '',
+                    avatar_blob BYTEA,
+                    updated_at BIGINT NOT NULL DEFAULT 0
+                );
+                "#,
+                r#"
+                CREATE TABLE IF NOT EXISTS excluded_chats (
+                    chat_id BIGINT PRIMARY KEY,
+                    excluded_at BIGINT NOT NULL DEFAULT 0
+                );
+                "#,
+                r#"
+                CREATE TABLE IF NOT EXISTS auto_reply_rules (
+                    id BIGSERIAL PRIMARY KEY,
+                    target_chat_id BIGINT NOT NULL DEFAULT 0,
+                    target_label TEXT NOT NULL DEFAULT '',
+                    keywords TEXT NOT NULL DEFAULT '',
+                    reply_text TEXT NOT NULL,
+                    one_shot BIGINT NOT NULL DEFAULT 1,
+                    only_new_chats BIGINT NOT NULL DEFAULT 0,
+                    delay_sec BIGINT NOT NULL DEFAULT 4,
+                    send_typing BIGINT NOT NULL DEFAULT 1,
+                    expires_at_unix BIGINT NOT NULL DEFAULT 0,
+                    enabled BIGINT NOT NULL DEFAULT 1,
+                    triggered_count BIGINT NOT NULL DEFAULT 0,
+                    last_triggered_at BIGINT NOT NULL DEFAULT 0,
+                    created_at BIGINT NOT NULL DEFAULT 0
+                );
+                "#,
+            ];
+            for stmt in stmts {
+                sqlx::query(stmt).execute(&self.pool).await?;
+            }
+            return Ok(());
+        }
+
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS scheduled_online_tasks (
@@ -246,7 +445,7 @@ impl SyncDb {
             None => (None, None, None, None),
         };
 
-        sqlx::query(
+        let _q = self.sql(
             r#"
             INSERT INTO cached_messages (
                 chat_id, message_id, sender_id, text,
@@ -260,7 +459,8 @@ impl SyncDb {
                 media_kind = COALESCE(excluded.media_kind, cached_messages.media_kind),
                 file_name = COALESCE(excluded.file_name, cached_messages.file_name);
             "#,
-        )
+        );
+        sqlx::query(&_q)
         .bind(chat_id)
         .bind(message_id)
         .bind(sender_id)
@@ -282,9 +482,10 @@ impl SyncDb {
         message_id: i32,
         new_text: &str,
     ) -> Result<Option<ArchivedMessageEvent>> {
-        let existing = sqlx::query(
+        let _q = self.sql(
             "SELECT sender_id, text, message_date FROM cached_messages WHERE chat_id = ?1 AND message_id = ?2",
-        )
+        );
+        let existing = sqlx::query(&_q)
         .bind(chat_id)
         .bind(message_id)
         .fetch_optional(&self.pool)
@@ -303,7 +504,8 @@ impl SyncDb {
             return Ok(None);
         }
 
-        sqlx::query("UPDATE cached_messages SET text = ?1 WHERE chat_id = ?2 AND message_id = ?3")
+        let _q = self.sql("UPDATE cached_messages SET text = ?1 WHERE chat_id = ?2 AND message_id = ?3");
+        sqlx::query(&_q)
             .bind(new_text)
             .bind(chat_id)
             .bind(message_id)
@@ -311,13 +513,15 @@ impl SyncDb {
             .await?;
 
         let observed_at = Utc::now();
-        let res = sqlx::query(
+        let _q = self.sql(
             r#"
             INSERT INTO archived_events (
                 chat_id, message_id, sender_id, kind, text, new_text, message_date, observed_at
             ) VALUES (?1, ?2, ?3, 'edited', ?4, ?5, ?6, ?7)
+            RETURNING seq
             "#,
-        )
+        );
+        let row = sqlx::query(&_q)
         .bind(chat_id)
         .bind(message_id)
         .bind(sender_id)
@@ -325,11 +529,11 @@ impl SyncDb {
         .bind(new_text)
         .bind(message_date.to_rfc3339())
         .bind(observed_at.to_rfc3339())
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
 
         Ok(Some(ArchivedMessageEvent {
-            seq: res.last_insert_rowid(),
+            seq: row.get::<i64, _>(0),
             chat_id,
             message_id,
             sender_id,
@@ -350,18 +554,20 @@ impl SyncDb {
     ) -> Result<Option<ArchivedMessageEvent>> {
         let row = match chat_id {
             Some(cid) => {
-                sqlx::query(
+                let _q = self.sql(
                     "SELECT chat_id, sender_id, text, vault_chat_id, vault_message_id, media_kind, file_name, message_date FROM cached_messages WHERE chat_id = ?1 AND message_id = ?2",
-                )
+                );
+                sqlx::query(&_q)
                 .bind(cid)
                 .bind(message_id)
                 .fetch_optional(&self.pool)
                 .await?
             }
             None => {
-                sqlx::query(
+                let _q = self.sql(
                     "SELECT chat_id, sender_id, text, vault_chat_id, vault_message_id, media_kind, file_name, message_date FROM cached_messages WHERE message_id = ?1 LIMIT 1",
-                )
+                );
+                sqlx::query(&_q)
                 .bind(message_id)
                 .fetch_optional(&self.pool)
                 .await?
@@ -415,15 +621,17 @@ impl SyncDb {
             None => (None, None, None, None),
         };
 
-        let res = sqlx::query(
+        let _q = self.sql(
             r#"
             INSERT INTO archived_events (
                 chat_id, message_id, sender_id, kind, text,
                 vault_chat_id, vault_message_id, media_kind, file_name,
                 message_date, observed_at
             ) VALUES (?1, ?2, ?3, 'deleted', ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            RETURNING seq
             "#,
-        )
+        );
+        let row = sqlx::query(&_q)
         .bind(resolved_chat_id)
         .bind(message_id)
         .bind(sender_id)
@@ -434,11 +642,11 @@ impl SyncDb {
         .bind(v_name)
         .bind(message_date.to_rfc3339())
         .bind(observed_at.to_rfc3339())
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
 
         Ok(Some(ArchivedMessageEvent {
-            seq: res.last_insert_rowid(),
+            seq: row.get::<i64, _>(0),
             chat_id: resolved_chat_id,
             message_id,
             sender_id,
@@ -452,7 +660,7 @@ impl SyncDb {
     }
 
     pub async fn fetch_since(&self, since_seq: i64, limit: i64) -> Result<(Vec<ArchivedMessageEvent>, bool)> {
-        let rows = sqlx::query(
+        let _q = self.sql(
             r#"
             SELECT seq, chat_id, message_id, sender_id, kind, text, new_text,
                    vault_chat_id, vault_message_id, media_kind, file_name,
@@ -462,7 +670,8 @@ impl SyncDb {
             ORDER BY seq ASC
             LIMIT ?2
             "#,
-        )
+        );
+        let rows = sqlx::query(&_q)
         .bind(since_seq)
         .bind(limit + 1)
         .fetch_all(&self.pool)
@@ -530,13 +739,14 @@ impl SyncDb {
             MessageEventKind::Edited => "edited",
         };
 
-        let existing = sqlx::query(
+        let _q = self.sql(
             r#"
             SELECT seq FROM archived_events
             WHERE chat_id = ?1 AND message_id = ?2 AND kind = ?3 AND text = ?4
             LIMIT 1
             "#,
-        )
+        );
+        let existing = sqlx::query(&_q)
         .bind(item.chat_id)
         .bind(item.message_id)
         .bind(kind_str)
@@ -549,9 +759,10 @@ impl SyncDb {
         }
 
         let mut vault_media: Option<VaultMediaRef> = None;
-        if let Ok(Some(row)) = sqlx::query(
+        let _q = self.sql(
             "SELECT vault_chat_id, vault_message_id, media_kind, file_name FROM cached_messages WHERE chat_id = ?1 AND message_id = ?2",
-        )
+        );
+        if let Ok(Some(row)) = sqlx::query(&_q)
         .bind(item.chat_id)
         .bind(item.message_id)
         .fetch_optional(&self.pool)
@@ -593,15 +804,17 @@ impl SyncDb {
         };
 
         let observed_at = Utc::now();
-        let res = sqlx::query(
+        let _q = self.sql(
             r#"
             INSERT INTO archived_events (
                 chat_id, message_id, sender_id, kind, text, new_text,
                 vault_chat_id, vault_message_id, media_kind, file_name,
                 message_date, observed_at
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            RETURNING seq
             "#,
-        )
+        );
+        let row = sqlx::query(&_q)
         .bind(item.chat_id)
         .bind(item.message_id)
         .bind(item.sender_id)
@@ -614,11 +827,11 @@ impl SyncDb {
         .bind(v_name)
         .bind(item.message_date.to_rfc3339())
         .bind(observed_at.to_rfc3339())
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
 
         Ok(Some(ArchivedMessageEvent {
-            seq: res.last_insert_rowid(),
+            seq: row.get::<i64, _>(0),
             chat_id: item.chat_id,
             message_id: item.message_id,
             sender_id: item.sender_id,
@@ -638,17 +851,18 @@ impl SyncDb {
         label: &str,
     ) -> Result<ScheduledOnlineTask> {
         let dur = duration_sec.clamp(3, 600);
-        let res = sqlx::query(
-            "INSERT INTO scheduled_online_tasks (execute_at_unix, duration_sec, label, status) VALUES (?1, ?2, ?3, 'pending')",
-        )
+        let _q = self.sql(
+            "INSERT INTO scheduled_online_tasks (execute_at_unix, duration_sec, label, status) VALUES (?1, ?2, ?3, 'pending') RETURNING id",
+        );
+        let row = sqlx::query(&_q)
         .bind(execute_at_unix)
         .bind(dur)
         .bind(label)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
 
         Ok(ScheduledOnlineTask {
-            id: res.last_insert_rowid(),
+            id: row.get::<i64, _>(0),
             execute_at_unix,
             duration_sec: dur,
             label: label.to_string(),
@@ -675,7 +889,8 @@ impl SyncDb {
     }
 
     pub async fn delete_scheduled_online(&self, id: i64) -> Result<bool> {
-        let res = sqlx::query("DELETE FROM scheduled_online_tasks WHERE id = ?1")
+        let _q = self.sql("DELETE FROM scheduled_online_tasks WHERE id = ?1");
+        let res = sqlx::query(&_q)
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -683,9 +898,10 @@ impl SyncDb {
     }
 
     pub async fn claim_due_online_tasks(&self, now_unix: i64) -> Result<Vec<ScheduledOnlineTask>> {
-        let rows = sqlx::query(
+        let _q = self.sql(
             "SELECT id, execute_at_unix, duration_sec, label, status FROM scheduled_online_tasks WHERE status = 'pending' AND execute_at_unix <= ?1 ORDER BY execute_at_unix ASC",
-        )
+        );
+        let rows = sqlx::query(&_q)
         .bind(now_unix)
         .fetch_all(&self.pool)
         .await?;
@@ -693,7 +909,8 @@ impl SyncDb {
         let mut tasks = Vec::with_capacity(rows.len());
         for r in rows {
             let id: i64 = r.get("id");
-            sqlx::query("UPDATE scheduled_online_tasks SET status = 'done' WHERE id = ?1")
+            let _q = self.sql("UPDATE scheduled_online_tasks SET status = 'done' WHERE id = ?1");
+            sqlx::query(&_q)
                 .bind(id)
                 .execute(&self.pool)
                 .await?;
@@ -709,9 +926,10 @@ impl SyncDb {
     }
 
     pub async fn add_tracked_user(&self, user_id: i64, label: &str) -> Result<()> {
-        sqlx::query(
+        let _q = self.sql(
             "INSERT INTO tracked_users (user_id, label) VALUES (?1, ?2) ON CONFLICT(user_id) DO UPDATE SET label = excluded.label",
-        )
+        );
+        sqlx::query(&_q)
         .bind(user_id)
         .bind(label)
         .execute(&self.pool)
@@ -720,7 +938,8 @@ impl SyncDb {
     }
 
     pub async fn remove_tracked_user(&self, user_id: i64) -> Result<bool> {
-        let res = sqlx::query("DELETE FROM tracked_users WHERE user_id = ?1")
+        let _q = self.sql("DELETE FROM tracked_users WHERE user_id = ?1");
+        let res = sqlx::query(&_q)
             .bind(user_id)
             .execute(&self.pool)
             .await?;
@@ -728,7 +947,8 @@ impl SyncDb {
     }
 
     pub async fn is_user_tracked(&self, user_id: i64) -> Result<bool> {
-        let row = sqlx::query("SELECT 1 FROM tracked_users WHERE user_id = ?1 LIMIT 1")
+        let _q = self.sql("SELECT 1 FROM tracked_users WHERE user_id = ?1 LIMIT 1");
+        let row = sqlx::query(&_q)
             .bind(user_id)
             .fetch_optional(&self.pool)
             .await?;
@@ -754,16 +974,17 @@ impl SyncDb {
         status: &str,
         observed_at_unix: i64,
     ) -> Result<UserStatusEvent> {
-        let res = sqlx::query(
-            "INSERT INTO user_status_events (user_id, status, observed_at_unix) VALUES (?1, ?2, ?3)",
-        )
+        let _q = self.sql(
+            "INSERT INTO user_status_events (user_id, status, observed_at_unix) VALUES (?1, ?2, ?3) RETURNING id",
+        );
+        let row = sqlx::query(&_q)
         .bind(user_id)
         .bind(status)
         .bind(observed_at_unix)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
         Ok(UserStatusEvent {
-            id: res.last_insert_rowid(),
+            id: row.get::<i64, _>(0),
             user_id,
             status: status.to_string(),
             observed_at_unix,
@@ -798,16 +1019,18 @@ impl SyncDb {
     }
 
     pub async fn get_active_auto_reply_rules(&self, now_unix: i64) -> Result<Vec<AutoReplyRule>> {
-        let _ = sqlx::query(
+        let _q = self.sql(
             "UPDATE auto_reply_rules SET enabled = 0 WHERE enabled = 1 AND expires_at_unix > 0 AND expires_at_unix <= ?1",
-        )
+        );
+        let _ = sqlx::query(&_q)
         .bind(now_unix)
         .execute(&self.pool)
         .await;
 
-        let rows = sqlx::query(
+        let _q = self.sql(
             "SELECT id, target_chat_id, target_label, keywords, reply_text, one_shot, only_new_chats, delay_sec, send_typing, expires_at_unix, enabled, triggered_count, last_triggered_at, created_at FROM auto_reply_rules WHERE enabled = 1 AND (expires_at_unix = 0 OR expires_at_unix > ?1) ORDER BY id DESC",
-        )
+        );
+        let rows = sqlx::query(&_q)
         .bind(now_unix)
         .fetch_all(&self.pool)
         .await?;
@@ -846,9 +1069,10 @@ impl SyncDb {
         expires_at_unix: i64,
     ) -> Result<i64> {
         let now = Utc::now().timestamp();
-        let res = sqlx::query(
-            "INSERT INTO auto_reply_rules (target_chat_id, target_label, keywords, reply_text, one_shot, only_new_chats, delay_sec, send_typing, expires_at_unix, enabled, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10)",
-        )
+        let _q = self.sql(
+            "INSERT INTO auto_reply_rules (target_chat_id, target_label, keywords, reply_text, one_shot, only_new_chats, delay_sec, send_typing, expires_at_unix, enabled, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10) RETURNING id",
+        );
+        let row = sqlx::query(&_q)
         .bind(target_chat_id)
         .bind(target_label)
         .bind(keywords)
@@ -859,13 +1083,14 @@ impl SyncDb {
         .bind(if send_typing { 1 } else { 0 })
         .bind(expires_at_unix.max(0))
         .bind(now)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
-        Ok(res.last_insert_rowid())
+        Ok(row.get::<i64, _>(0))
     }
 
     pub async fn toggle_auto_reply_rule(&self, id: i64, enabled: bool) -> Result<bool> {
-        let res = sqlx::query("UPDATE auto_reply_rules SET enabled = ?2 WHERE id = ?1")
+        let _q = self.sql("UPDATE auto_reply_rules SET enabled = ?2 WHERE id = ?1");
+        let res = sqlx::query(&_q)
             .bind(id)
             .bind(if enabled { 1 } else { 0 })
             .execute(&self.pool)
@@ -874,7 +1099,8 @@ impl SyncDb {
     }
 
     pub async fn delete_auto_reply_rule(&self, id: i64) -> Result<bool> {
-        let res = sqlx::query("DELETE FROM auto_reply_rules WHERE id = ?1")
+        let _q = self.sql("DELETE FROM auto_reply_rules WHERE id = ?1");
+        let res = sqlx::query(&_q)
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -883,17 +1109,19 @@ impl SyncDb {
 
     pub async fn try_claim_auto_reply(&self, id: i64, one_shot: bool, now_unix: i64) -> Result<bool> {
         let res = if one_shot {
-            sqlx::query(
+            let _q = self.sql(
                 "UPDATE auto_reply_rules SET enabled = 0, triggered_count = triggered_count + 1, last_triggered_at = ?2 WHERE id = ?1 AND enabled = 1",
-            )
+            );
+            sqlx::query(&_q)
             .bind(id)
             .bind(now_unix)
             .execute(&self.pool)
             .await?
         } else {
-            sqlx::query(
+            let _q = self.sql(
                 "UPDATE auto_reply_rules SET triggered_count = triggered_count + 1, last_triggered_at = ?2 WHERE id = ?1 AND enabled = 1 AND (?2 - last_triggered_at) >= 60",
-            )
+            );
+            sqlx::query(&_q)
             .bind(id)
             .bind(now_unix)
             .execute(&self.pool)
@@ -904,17 +1132,19 @@ impl SyncDb {
 
     pub async fn release_auto_reply_claim(&self, id: i64, one_shot: bool, prev_last_triggered_at: i64) -> Result<()> {
         if one_shot {
-            sqlx::query(
+            let _q = self.sql(
                 "UPDATE auto_reply_rules SET enabled = 1, triggered_count = MAX(0, triggered_count - 1), last_triggered_at = ?2 WHERE id = ?1",
-            )
+            );
+            sqlx::query(&_q)
             .bind(id)
             .bind(prev_last_triggered_at)
             .execute(&self.pool)
             .await?;
         } else {
-            sqlx::query(
+            let _q = self.sql(
                 "UPDATE auto_reply_rules SET triggered_count = MAX(0, triggered_count - 1), last_triggered_at = ?2 WHERE id = ?1",
-            )
+            );
+            sqlx::query(&_q)
             .bind(id)
             .bind(prev_last_triggered_at)
             .execute(&self.pool)
@@ -927,9 +1157,10 @@ impl SyncDb {
         if owner_id == 0 {
             return Ok(false);
         }
-        let row = sqlx::query(
+        let _q = self.sql(
             "SELECT 1 FROM cached_messages WHERE chat_id = ?1 AND sender_id = ?2 LIMIT 1",
-        )
+        );
+        let row = sqlx::query(&_q)
         .bind(chat_id)
         .bind(owner_id)
         .fetch_optional(&self.pool)
@@ -944,17 +1175,19 @@ impl SyncDb {
     ) -> Result<Vec<UserStatusEvent>> {
         let lim = limit.clamp(1, 200);
         let rows = if let Some(uid) = user_id {
-            sqlx::query(
+            let _q = self.sql(
                 "SELECT id, user_id, status, observed_at_unix FROM user_status_events WHERE user_id = ?1 ORDER BY id DESC LIMIT ?2",
-            )
+            );
+            sqlx::query(&_q)
             .bind(uid)
             .bind(lim)
             .fetch_all(&self.pool)
             .await?
         } else {
-            sqlx::query(
+            let _q = self.sql(
                 "SELECT id, user_id, status, observed_at_unix FROM user_status_events ORDER BY id DESC LIMIT ?1",
-            )
+            );
+            sqlx::query(&_q)
             .bind(lim)
             .fetch_all(&self.pool)
             .await?
@@ -978,7 +1211,7 @@ impl SyncDb {
         avatar_blob: Option<&[u8]>,
     ) -> Result<()> {
         let now = Utc::now().timestamp();
-        sqlx::query(
+        let _q = self.sql(
             r#"
             INSERT INTO chat_metadata (chat_id, title, username, avatar_blob, updated_at)
             VALUES (?1, ?2, ?3, ?4, ?5)
@@ -988,7 +1221,8 @@ impl SyncDb {
                 avatar_blob = COALESCE(?4, chat_metadata.avatar_blob),
                 updated_at = ?5
             "#,
-        )
+        );
+        sqlx::query(&_q)
         .bind(chat_id)
         .bind(title)
         .bind(username)
@@ -1000,7 +1234,8 @@ impl SyncDb {
     }
 
     pub async fn has_chat_metadata(&self, chat_id: i64) -> Result<bool> {
-        let row = sqlx::query("SELECT 1 FROM chat_metadata WHERE chat_id = ?1")
+        let _q = self.sql("SELECT 1 FROM chat_metadata WHERE chat_id = ?1");
+        let row = sqlx::query(&_q)
             .bind(chat_id)
             .fetch_optional(&self.pool)
             .await?;
@@ -1008,7 +1243,8 @@ impl SyncDb {
     }
 
     pub async fn get_chat_avatar(&self, chat_id: i64) -> Result<Option<Vec<u8>>> {
-        let row = sqlx::query("SELECT avatar_blob FROM chat_metadata WHERE chat_id = ?1")
+        let _q = self.sql("SELECT avatar_blob FROM chat_metadata WHERE chat_id = ?1");
+        let row = sqlx::query(&_q)
             .bind(chat_id)
             .fetch_optional(&self.pool)
             .await?;
@@ -1016,7 +1252,8 @@ impl SyncDb {
     }
 
     pub async fn is_chat_excluded(&self, chat_id: i64) -> Result<bool> {
-        let row = sqlx::query("SELECT 1 FROM excluded_chats WHERE chat_id = ?1")
+        let _q = self.sql("SELECT 1 FROM excluded_chats WHERE chat_id = ?1");
+        let row = sqlx::query(&_q)
             .bind(chat_id)
             .fetch_optional(&self.pool)
             .await?;
@@ -1026,15 +1263,17 @@ impl SyncDb {
     pub async fn set_chat_excluded(&self, chat_id: i64, excluded: bool) -> Result<()> {
         if excluded {
             let now = Utc::now().timestamp();
-            sqlx::query(
+            let _q = self.sql(
                 "INSERT INTO excluded_chats (chat_id, excluded_at) VALUES (?1, ?2) ON CONFLICT(chat_id) DO NOTHING",
-            )
+            );
+            sqlx::query(&_q)
             .bind(chat_id)
             .bind(now)
             .execute(&self.pool)
             .await?;
         } else {
-            sqlx::query("DELETE FROM excluded_chats WHERE chat_id = ?1")
+            let _q = self.sql("DELETE FROM excluded_chats WHERE chat_id = ?1");
+            sqlx::query(&_q)
                 .bind(chat_id)
                 .execute(&self.pool)
                 .await?;
@@ -1050,15 +1289,18 @@ impl SyncDb {
     }
 
     pub async fn purge_chat_events(&self, chat_id: i64) -> Result<u64> {
-        let res = sqlx::query("DELETE FROM archived_events WHERE chat_id = ?1")
+        let _q = self.sql("DELETE FROM archived_events WHERE chat_id = ?1");
+        let res = sqlx::query(&_q)
             .bind(chat_id)
             .execute(&self.pool)
             .await?;
-        sqlx::query("DELETE FROM cached_messages WHERE chat_id = ?1")
+        let _q = self.sql("DELETE FROM cached_messages WHERE chat_id = ?1");
+        sqlx::query(&_q)
             .bind(chat_id)
             .execute(&self.pool)
             .await?;
-        sqlx::query("DELETE FROM message_media WHERE chat_id = ?1")
+        let _q = self.sql("DELETE FROM message_media WHERE chat_id = ?1");
+        sqlx::query(&_q)
             .bind(chat_id)
             .execute(&self.pool)
             .await?;
@@ -1073,7 +1315,7 @@ impl SyncDb {
         data: &[u8],
     ) -> Result<()> {
         let now = Utc::now().timestamp();
-        sqlx::query(
+        let _q = self.sql(
             r#"
             INSERT INTO message_media (chat_id, message_id, mime_type, media_blob, created_at)
             VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1082,7 +1324,8 @@ impl SyncDb {
                 media_blob = excluded.media_blob,
                 created_at = excluded.created_at
             "#,
-        )
+        );
+        sqlx::query(&_q)
         .bind(chat_id)
         .bind(message_id)
         .bind(mime_type)
@@ -1092,7 +1335,20 @@ impl SyncDb {
         .await?;
 
         // Keep at most 150 non-archived cached media blobs so RAM/disk stays bounded.
-        let _ = sqlx::query(
+        let prune_sql = if self.is_postgres {
+            r#"
+            DELETE FROM message_media
+            WHERE (chat_id, message_id) IN (
+                SELECT m.chat_id, m.message_id
+                FROM message_media m
+                LEFT JOIN archived_events a
+                    ON a.chat_id = m.chat_id AND a.message_id = m.message_id
+                WHERE a.seq IS NULL
+                ORDER BY m.created_at DESC
+                OFFSET 150
+            )
+            "#
+        } else {
             r#"
             DELETE FROM message_media
             WHERE rowid IN (
@@ -1104,10 +1360,9 @@ impl SyncDb {
                 ORDER BY m.created_at DESC
                 LIMIT -1 OFFSET 150
             )
-            "#,
-        )
-        .execute(&self.pool)
-        .await;
+            "#
+        };
+        let _ = sqlx::query(prune_sql).execute(&self.pool).await;
 
         Ok(())
     }
@@ -1117,9 +1372,10 @@ impl SyncDb {
         chat_id: i64,
         message_id: i32,
     ) -> Result<Option<(String, Vec<u8>)>> {
-        let row = sqlx::query(
+        let _q = self.sql(
             "SELECT mime_type, media_blob FROM message_media WHERE chat_id = ?1 AND message_id = ?2",
-        )
+        );
+        let row = sqlx::query(&_q)
         .bind(chat_id)
         .bind(message_id)
         .fetch_optional(&self.pool)
@@ -1186,7 +1442,7 @@ impl SyncDb {
         limit: i64,
     ) -> Result<Vec<ArchivedMessageEvent>> {
         let lim = limit.clamp(1, 500);
-        let rows = sqlx::query(
+        let _q = self.sql(
             r#"
             SELECT seq, chat_id, message_id, sender_id, kind, text, new_text,
                    vault_chat_id, vault_message_id, media_kind, file_name,
@@ -1196,7 +1452,8 @@ impl SyncDb {
             ORDER BY seq DESC
             LIMIT ?2
             "#,
-        )
+        );
+        let rows = sqlx::query(&_q)
         .bind(chat_id)
         .bind(lim)
         .fetch_all(&self.pool)
@@ -1271,9 +1528,10 @@ impl SyncDb {
     ) -> Result<usize> {
         let mut inserted = 0usize;
         for ev in events {
-            let exists = sqlx::query(
+            let _q = self.sql(
                 "SELECT 1 FROM archived_events WHERE chat_id = ?1 AND message_id = ?2 AND observed_at = ?3 LIMIT 1",
-            )
+            );
+            let exists = sqlx::query(&_q)
             .bind(ev.chat_id)
             .bind(ev.message_id)
             .bind(ev.observed_at.to_rfc3339())
@@ -1295,7 +1553,7 @@ impl SyncDb {
                 ),
                 None => (None, None, None, None),
             };
-            sqlx::query(
+            let _q = self.sql(
                 r#"
                 INSERT INTO archived_events (
                     chat_id, message_id, sender_id, kind, text, new_text,
@@ -1303,7 +1561,8 @@ impl SyncDb {
                     message_date, observed_at
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                 "#,
-            )
+            );
+            sqlx::query(&_q)
             .bind(ev.chat_id)
             .bind(ev.message_id)
             .bind(ev.sender_id)
@@ -1327,9 +1586,10 @@ impl SyncDb {
     }
 
     pub async fn set_kv(&self, key: &str, val: &str) -> Result<()> {
-        sqlx::query(
+        let _q = self.sql(
             "INSERT INTO kv_store (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-        )
+        );
+        sqlx::query(&_q)
         .bind(key)
         .bind(val)
         .execute(&self.pool)
@@ -1338,7 +1598,8 @@ impl SyncDb {
     }
 
     pub async fn get_kv(&self, key: &str) -> Result<Option<String>> {
-        let row = sqlx::query("SELECT v FROM kv_store WHERE k = ?1")
+        let _q = self.sql("SELECT v FROM kv_store WHERE k = ?1");
+        let row = sqlx::query(&_q)
             .bind(key)
             .fetch_optional(&self.pool)
             .await?;
@@ -1397,20 +1658,22 @@ impl SyncDb {
         trigger_at_unix: i64,
     ) -> Result<i64> {
         let now = Utc::now().timestamp();
-        let res = sqlx::query(
+        let _q = self.sql(
             r#"
             INSERT INTO fake_notifications (sender_name, text, avatar_base64, trigger_at_unix, created_at)
             VALUES (?1, ?2, ?3, ?4, ?5)
+            RETURNING id
             "#,
-        )
+        );
+        let row = sqlx::query(&_q)
         .bind(sender_name)
         .bind(text)
         .bind(avatar_base64)
         .bind(trigger_at_unix)
         .bind(now)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
-        Ok(res.last_insert_rowid())
+        Ok(row.get::<i64, _>(0))
     }
 
     pub async fn list_fake_notifications(&self) -> Result<Vec<FakeNotification>> {
@@ -1451,7 +1714,8 @@ impl SyncDb {
     }
 
     pub async fn delete_fake_notification(&self, id: i64) -> Result<()> {
-        sqlx::query("DELETE FROM fake_notifications WHERE id = ?1")
+        let _q = self.sql("DELETE FROM fake_notifications WHERE id = ?1");
+        sqlx::query(&_q)
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -1494,9 +1758,10 @@ impl SyncDb {
                 .fetch_optional(&self.pool)
                 .await?;
             if let Some(id) = existing {
-                sqlx::query(
+                let _q = self.sql(
                     "UPDATE tg_accounts SET phone = ?1, username = ?2, full_name = ?3, session_b64 = ?4, is_active = 1 WHERE id = ?5",
-                )
+                );
+                sqlx::query(&_q)
                 .bind(phone)
                 .bind(username)
                 .bind(full_name)
@@ -1507,22 +1772,24 @@ impl SyncDb {
                 return Ok(id);
             }
         }
-        let res = sqlx::query(
-            "INSERT INTO tg_accounts (user_id, phone, username, full_name, session_b64, is_active, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
-        )
+        let _q = self.sql(
+            "INSERT INTO tg_accounts (user_id, phone, username, full_name, session_b64, is_active, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6) RETURNING id",
+        );
+        let row = sqlx::query(&_q)
         .bind(user_id)
         .bind(phone)
         .bind(username)
         .bind(full_name)
         .bind(session_b64)
         .bind(now)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
-        Ok(res.last_insert_rowid())
+        Ok(row.get::<i64, _>(0))
     }
 
     pub async fn update_account_meta(&self, id: i64, user_id: i64, username: &str, full_name: &str) -> Result<()> {
-        sqlx::query("UPDATE tg_accounts SET user_id = ?1, username = ?2, full_name = ?3 WHERE id = ?4")
+        let _q = self.sql("UPDATE tg_accounts SET user_id = ?1, username = ?2, full_name = ?3 WHERE id = ?4");
+        sqlx::query(&_q)
             .bind(user_id)
             .bind(username)
             .bind(full_name)
@@ -1533,7 +1800,8 @@ impl SyncDb {
     }
 
     pub async fn delete_account(&self, id: i64) -> Result<()> {
-        sqlx::query("DELETE FROM tg_accounts WHERE id = ?1")
+        let _q = self.sql("DELETE FROM tg_accounts WHERE id = ?1");
+        sqlx::query(&_q)
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -1917,5 +2185,21 @@ mod tests {
         assert!(db.try_claim_auto_reply(repeat_id, false, 1000).await.unwrap());
         assert!(!db.try_claim_auto_reply(repeat_id, false, 1030).await.unwrap());
         assert!(db.try_claim_auto_reply(repeat_id, false, 1060).await.unwrap());
+    }
+
+    #[test]
+    fn rewrite_placeholders_converts_positional_and_anonymous_params() {
+        assert_eq!(
+            rewrite_placeholders(true, "SELECT * FROM t WHERE a = ?1 AND b = ?2 AND c = '?'"),
+            "SELECT * FROM t WHERE a = $1 AND b = $2 AND c = '?'"
+        );
+        assert_eq!(
+            rewrite_placeholders(true, "INSERT INTO t VALUES (?, ?)"),
+            "INSERT INTO t VALUES ($1, $2)"
+        );
+        assert_eq!(
+            rewrite_placeholders(false, "SELECT * FROM t WHERE a = ?1"),
+            "SELECT * FROM t WHERE a = ?1"
+        );
     }
 }
