@@ -17,3 +17,5 @@ services:
         sync: false
       - key: VAULT_CHANNEL_ID
         sync: false
+      - key: APP_GITHUB_REPO
+        value: Trubik1/NexoGram_android

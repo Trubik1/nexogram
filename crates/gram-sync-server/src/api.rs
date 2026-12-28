@@ -2979,19 +2979,124 @@ struct AppReleaseInfo {
 async fn app_version_handler(State(state): State<AppState>) -> impl IntoResponse {
     if let Ok(Some(raw)) = state.db.get_kv("app_latest_release").await {
         if let Ok(info) = serde_json::from_str::<AppReleaseInfo>(&raw) {
-            return (StatusCode::OK, Json(info)).into_response();
+            if info.version_code > 0 {
+                return (StatusCode::OK, Json(info)).into_response();
+            }
         }
+    }
+    if let Some(fallback) = resolve_fallback_app_release().await {
+        if let Ok(raw) = serde_json::to_string(&fallback) {
+            let _ = state.db.set_kv("app_latest_release", &raw).await;
+        }
+        return (StatusCode::OK, Json(fallback)).into_response();
     }
     (
         StatusCode::OK,
         Json(AppReleaseInfo {
             version_code: 0,
-            version_name: "13.2.2".to_string(),
+            version_name: "13.4.6".to_string(),
             download_url: String::new(),
             changelog: String::new(),
         }),
     )
         .into_response()
+}
+
+fn parse_github_release_to_app_info(json: &serde_json::Value) -> Option<AppReleaseInfo> {
+    let tag = json.get("tag_name").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let mut version_code: i64 = 0;
+    for part in tag.split(|c: char| !c.is_ascii_digit()) {
+        if let Ok(n) = part.parse::<i64>() {
+            if n >= 1000 {
+                version_code = n;
+            }
+        }
+    }
+    if version_code <= 0 {
+        return None;
+    }
+    let assets = json.get("assets").and_then(|v| v.as_array())?;
+    let mut download_url = String::new();
+    for asset in assets {
+        let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let url = asset
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if name.ends_with(".apk") && !url.is_empty() {
+            download_url = url.to_string();
+            break;
+        }
+    }
+    if download_url.is_empty() {
+        return None;
+    }
+    let clean_tag = tag.trim_start_matches('v');
+    let version_name = clean_tag
+        .split('-')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("13.4.6")
+        .to_string();
+    let changelog = json
+        .get("body")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Доступна новая сборка Nexogram.")
+        .to_string();
+    Some(AppReleaseInfo {
+        version_code,
+        version_name,
+        download_url,
+        changelog,
+    })
+}
+
+async fn resolve_fallback_app_release() -> Option<AppReleaseInfo> {
+    if let Ok(raw) = std::env::var("APP_FALLBACK_RELEASE_JSON") {
+        if let Ok(info) = serde_json::from_str::<AppReleaseInfo>(raw.trim()) {
+            if info.version_code > 0 {
+                return Some(info);
+            }
+        }
+    }
+    static GH_CACHE: tokio::sync::OnceCell<tokio::sync::Mutex<(i64, Option<AppReleaseInfo>)>> =
+        tokio::sync::OnceCell::const_new();
+    let cache = GH_CACHE
+        .get_or_init(|| async { tokio::sync::Mutex::new((0, None)) })
+        .await;
+    let now = chrono::Utc::now().timestamp();
+    {
+        let guard = cache.lock().await;
+        if guard.0 > 0 && (now - guard.0) < 300 {
+            if let Some(ref info) = guard.1 {
+                return Some(info.clone());
+            }
+        }
+    }
+    let repo = std::env::var("APP_GITHUB_REPO")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Trubik1/NexoGram_android".to_string());
+    let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(6))
+        .user_agent("gram-sync-server/1.0")
+        .build()
+        .ok()?;
+    let fetched = match client.get(&api_url).send().await {
+        Ok(resp) if resp.status().is_success() => resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|j| parse_github_release_to_app_info(&j)),
+        _ => None,
+    };
+    let mut guard = cache.lock().await;
+    *guard = (now, fetched.clone());
+    fetched
 }
 
 async fn app_publish_handler(
@@ -3059,6 +3164,15 @@ async fn app_download_handler(State(state): State<AppState>) -> impl IntoRespons
                     resp_headers.insert(header::LOCATION, val);
                     return (StatusCode::FOUND, resp_headers).into_response();
                 }
+            }
+        }
+    }
+    if let Some(fallback) = resolve_fallback_app_release().await {
+        if !fallback.download_url.is_empty() && fallback.download_url != "/api/v1/app/download" {
+            if let Ok(val) = HeaderValue::from_str(&fallback.download_url) {
+                let mut resp_headers = HeaderMap::new();
+                resp_headers.insert(header::LOCATION, val);
+                return (StatusCode::FOUND, resp_headers).into_response();
             }
         }
     }
@@ -4129,5 +4243,25 @@ mod api_helper_tests {
             r#"{"events":[{"chat_id":-100,"message_id":5,"sender_id":7,"kind":"deleted","text":"x","new_text":null,"message_date":"not-a-date"}]}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn parse_github_release_extracts_version_and_apk_asset() {
+        let json = serde_json::json!({
+            "tag_name": "v13.4.6-73445",
+            "body": "Per-chat Ghost Mode",
+            "assets": [
+                { "name": "checksums.txt", "browser_download_url": "https://example.com/sums.txt" },
+                { "name": "Nexogram.apk", "browser_download_url": "https://github.com/Trubik1/NexoGram_android/releases/download/v13.4.6-73445/Nexogram.apk" }
+            ]
+        });
+        let info = parse_github_release_to_app_info(&json).expect("valid release");
+        assert_eq!(info.version_code, 73445);
+        assert_eq!(info.version_name, "13.4.6");
+        assert_eq!(info.changelog, "Per-chat Ghost Mode");
+        assert!(info.download_url.ends_with("/Nexogram.apk"));
+
+        let missing_apk = serde_json::json!({ "tag_name": "v13.4.6-73445", "assets": [] });
+        assert!(parse_github_release_to_app_info(&missing_apk).is_none());
     }
 }
