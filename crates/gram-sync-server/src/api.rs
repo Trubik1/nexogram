@@ -3152,9 +3152,52 @@ async fn app_upload_handler(
         .into_response()
 }
 
-async fn app_download_handler(State(state): State<AppState>) -> impl IntoResponse {
+/// Parses an HTTP byte range header (RFC 7233 single range, e.g. `bytes=100-`, `bytes=100-199`, `bytes=-500`).
+/// Returns `None` if absent/unsupported (caller serves full 200 OK),
+/// `Some(Ok((start, end)))` for inclusive bounds, or `Some(Err(()))` for 416 Range Not Satisfiable.
+fn parse_byte_range(header_value: &str, total_len: u64) -> Option<Result<(u64, u64), ()>> {
+    let spec = header_value.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    if total_len == 0 {
+        return Some(Err(()));
+    }
+    if start_s.is_empty() {
+        let suffix = end_s.parse::<u64>().ok()?;
+        if suffix == 0 {
+            return Some(Err(()));
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some(Ok((start, total_len - 1)));
+    }
+    let start = start_s.parse::<u64>().ok()?;
+    if start >= total_len {
+        return Some(Err(()));
+    }
+    let end = if end_s.is_empty() {
+        total_len - 1
+    } else {
+        let parsed = end_s.parse::<u64>().ok()?;
+        if parsed < start {
+            return Some(Err(()));
+        }
+        parsed.min(total_len - 1)
+    };
+    Some(Ok((start, end)))
+}
+
+async fn app_download_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     let path = std::env::temp_dir().join("nexogram-latest.apk");
-    if let Ok(bytes) = tokio::fs::read(&path).await {
+    if let Ok(meta) = tokio::fs::metadata(&path).await {
+        let total_len = meta.len();
+        let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
         let mut resp_headers = HeaderMap::new();
         resp_headers.insert(
             header::CONTENT_TYPE,
@@ -3164,7 +3207,50 @@ async fn app_download_handler(State(state): State<AppState>) -> impl IntoRespons
             header::CONTENT_DISPOSITION,
             HeaderValue::from_static("attachment; filename=\"Nexogram-latest.apk\""),
         );
-        return (StatusCode::OK, resp_headers, bytes).into_response();
+        resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+
+        if let Some(raw_range) = range_hdr {
+            if let Some(range_res) = parse_byte_range(raw_range, total_len) {
+                match range_res {
+                    Ok((start, end)) => {
+                        let slice_len = end - start + 1;
+                        if let Ok(mut file) = tokio::fs::File::open(&path).await {
+                            use tokio::io::{AsyncReadExt, AsyncSeekExt};
+                            if file.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
+                                let mut buf = vec![0u8; slice_len as usize];
+                                if file.read_exact(&mut buf).await.is_ok() {
+                                    if let Ok(cr) = HeaderValue::from_str(&format!(
+                                        "bytes {start}-{end}/{total_len}"
+                                    )) {
+                                        resp_headers.insert(header::CONTENT_RANGE, cr);
+                                    }
+                                    if let Ok(cl) = HeaderValue::from_str(&slice_len.to_string()) {
+                                        resp_headers.insert(header::CONTENT_LENGTH, cl);
+                                    }
+                                    return (StatusCode::PARTIAL_CONTENT, resp_headers, buf)
+                                        .into_response();
+                                }
+                            }
+                        }
+                        return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read APK slice")
+                            .into_response();
+                    }
+                    Err(()) => {
+                        if let Ok(cr) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                            resp_headers.insert(header::CONTENT_RANGE, cr);
+                        }
+                        return (StatusCode::RANGE_NOT_SATISFIABLE, resp_headers).into_response();
+                    }
+                }
+            }
+        }
+
+        if let Ok(bytes) = tokio::fs::read(&path).await {
+            if let Ok(cl) = HeaderValue::from_str(&bytes.len().to_string()) {
+                resp_headers.insert(header::CONTENT_LENGTH, cl);
+            }
+            return (StatusCode::OK, resp_headers, bytes).into_response();
+        }
     }
     if let Ok(Some(raw)) = state.db.get_kv("app_latest_release").await {
         if let Ok(info) = serde_json::from_str::<AppReleaseInfo>(&raw) {
@@ -4326,5 +4412,96 @@ mod api_helper_tests {
 
         let missing_apk = serde_json::json!({ "tag_name": "v13.4.6-73445", "assets": [] });
         assert!(parse_github_release_to_app_info(&missing_apk).is_none());
+    }
+
+    #[test]
+    fn parse_byte_range_handles_valid_open_suffix_and_invalid_ranges() {
+        assert_eq!(parse_byte_range("bytes=0-9", 100), Some(Ok((0, 9))));
+        assert_eq!(parse_byte_range("bytes=10-", 100), Some(Ok((10, 99))));
+        assert_eq!(parse_byte_range("bytes=50-500", 100), Some(Ok((50, 99))));
+        assert_eq!(parse_byte_range("bytes=-25", 100), Some(Ok((75, 99))));
+        assert_eq!(parse_byte_range("bytes=100-", 100), Some(Err(())));
+        assert_eq!(parse_byte_range("bytes=20-10", 100), Some(Err(())));
+        assert_eq!(parse_byte_range("bytes=0-0", 0), Some(Err(())));
+        assert_eq!(parse_byte_range("items=0-5", 100), None);
+        assert_eq!(parse_byte_range("bytes=0-1, 5-6", 100), None);
+    }
+
+    #[tokio::test]
+    async fn app_download_supports_range_resume_and_rejects_unsatisfiable() {
+        let path = std::env::temp_dir().join("nexogram-latest.apk");
+        let backup = tokio::fs::read(&path).await.ok();
+        let payload = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        tokio::fs::write(&path, payload).await.unwrap();
+
+        let db = SyncDb::connect("sqlite::memory:").await.unwrap();
+        let (tx, _) = broadcast::channel(4);
+        let (status_tx, _) = broadcast::channel(4);
+        let state = AppState::new(
+            db,
+            "tok".to_string(),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            status_tx,
+        );
+        let app = build_router(state);
+
+        // Full 200 response includes Accept-Ranges: bytes
+        let full = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/app/download")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(full.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+        let full_bytes = axum::body::to_bytes(full.into_body(), 1024).await.unwrap();
+        assert_eq!(&full_bytes[..], payload);
+
+        // Partial 206 resume from byte 10
+        let part = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/app/download")
+                    .header(header::RANGE, "bytes=10-19")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            part.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 10-19/36"
+        );
+        let part_bytes = axum::body::to_bytes(part.into_body(), 1024).await.unwrap();
+        assert_eq!(&part_bytes[..], b"abcdefghij");
+
+        // Unsatisfiable 416 range
+        let bad = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/app/download")
+                    .header(header::RANGE, "bytes=100-")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        match backup {
+            Some(old) => {
+                let _ = tokio::fs::write(&path, old).await;
+            }
+            None => {
+                let _ = tokio::fs::remove_file(&path).await;
+            }
+        }
     }
 }
