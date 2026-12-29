@@ -1542,6 +1542,30 @@ async fn delete_auto_reply_handler(
     Ok(Json(serde_json::json!({ "ok": ok })))
 }
 
+fn check_ws_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(origin) = origins.next() else {
+        // Native clients do not normally send a browser origin.
+        return Ok(());
+    };
+    if origins.next().is_some() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let origin = origin.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let authority = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+        .ok_or(StatusCode::FORBIDDEN)?;
+    if host.is_empty() || !authority.eq_ignore_ascii_case(host) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(())
+}
+
 async fn ws_status_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1551,6 +1575,7 @@ async fn ws_status_handler(
         return Err(StatusCode::UNAUTHORIZED);
     }
 
+    check_ws_origin(&headers)?;
     Ok(ws.on_upgrade(move |mut socket: WebSocket| async move {
         let mut rx = state.status_tx.subscribe();
         while let Ok(event) = rx.recv().await {
@@ -1571,22 +1596,7 @@ async fn ws_handler(
     if !is_authorized(&headers, &state) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        let host = headers
-            .get(header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("nexogram.onrender.com");
-        let origin_host = origin
-            .strip_prefix("https://")
-            .or_else(|| origin.strip_prefix("http://"))
-            .unwrap_or(origin)
-            .split('/')
-            .next()
-            .unwrap_or("");
-        if !origin_host.eq_ignore_ascii_case(host) {
-            return Err(StatusCode::FORBIDDEN);
-        }
-    }
+    check_ws_origin(&headers)?;
     Ok(ws.on_upgrade(move |socket| handle_ws_client(socket, state)))
 }
 
@@ -3889,6 +3899,35 @@ mod api_helper_tests {
             map.append(*name, HeaderValue::from_str(value).expect("valid header value"));
         }
         map
+    }
+
+    #[test]
+    fn websocket_allows_native_clients_and_matching_browser_hosts() {
+        assert_eq!(check_ws_origin(&HeaderMap::new()), Ok(()));
+        for (host, origin) in [
+            ("localhost:8080", "http://localhost:8080"),
+            ("Sync.Example", "https://sync.example"),
+            ("[::1]:8000", "http://[::1]:8000"),
+        ] {
+            let headers = header_map(&[("host", host), ("origin", origin)]);
+            assert_eq!(check_ws_origin(&headers), Ok(()));
+        }
+    }
+
+    #[test]
+    fn websocket_rejects_mismatched_or_ambiguous_origins() {
+        let host = ("host", "sync.example");
+        let origin = ("origin", "https://sync.example");
+        for headers in [
+            header_map(&[origin]),
+            header_map(&[host, origin, origin]),
+            header_map(&[host, ("origin", "null")]),
+            header_map(&[host, ("origin", "https://other.example")]),
+            header_map(&[host, ("origin", "https://sync.example:8080")]),
+            header_map(&[host, ("origin", "https://sync.example/path")]),
+        ] {
+            assert_eq!(check_ws_origin(&headers), Err(StatusCode::FORBIDDEN));
+        }
     }
 
     #[tokio::test]
