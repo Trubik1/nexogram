@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="150" height="150" viewBox="0 0 150 150">
+  <defs>
+    <clipPath id="clip0">
+      <rect width="150" height="150" rx="32" ry="32"/>
+    </clipPath>
+    <clipPath id="clip1">
+      <rect width="150" height="150"/>
+    </clipPath>
+    <linearGradient id="grad2" x1="0" y1="0.5" x2="1" y2="0.5" gradientUnits="objectBoundingBox" gradientTransform="matrix(1 1 -1 1 0.5 -0.5)">
+      <stop offset="0%" stop-color="#0F2F7A"/>
+      <stop offset="100%" stop-color="#1E5FE0"/>
+    </linearGradient>
+    <linearGradient id="grad3" x1="0" y1="0.5" x2="1" y2="0.5" gradientUnits="objectBoundingBox" gradientTransform="matrix(-0.66264 0.892357 -0.925881 -0.638648 1.268423 0.373631)">
+      <stop offset="0%" stop-color="#9BD8FF"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+  </defs>
+  <g>
+    <rect width="150" height="150" rx="32" ry="32" fill="#13161B"/>
+    <g clip-path="url(#clip0)">
+      <g clip-path="url(#clip1)">
+        <path d="M0 0L150 0L150 150L0 150L0 0Z" fill="url(#grad2)"/>
+        <g transform="translate(10.27, 7.96)">
+          <path d="M93.15 1.58L17.18 27.29C6.85 30.88 0 39.74 0 49.88C0 60.83 7.78 70.16 18.89 73.65L35.84 79.44C42.07 81.52 46.01 85.7 47.95 93.01L53.98 113.87C57.49 126.29 67.2 133.95 77.88 133.95C88.64 133.95 98.63 126.78 101.7 115.72L127.62 35.07C128.53 32.18 129.1 29.18 129.1 26.58C129.1 11.6 117.7 0 102.59 0C99.26 0 96.07 0.54 93.14 1.57L93.15 1.58Z" fill="url(#grad3)"/>
+        </g>
+      </g>
+    </g>
+  </g>
+</svg>
