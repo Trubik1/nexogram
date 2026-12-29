@@ -1133,7 +1133,7 @@ impl SyncDb {
     pub async fn release_auto_reply_claim(&self, id: i64, one_shot: bool, prev_last_triggered_at: i64) -> Result<()> {
         if one_shot {
             let _q = self.sql(
-                "UPDATE auto_reply_rules SET enabled = 1, triggered_count = MAX(0, triggered_count - 1), last_triggered_at = ?2 WHERE id = ?1",
+                "UPDATE auto_reply_rules SET enabled = 1, triggered_count = CASE WHEN triggered_count > 0 THEN triggered_count - 1 ELSE 0 END, last_triggered_at = ?2 WHERE id = ?1",
             );
             sqlx::query(&_q)
             .bind(id)
@@ -1142,7 +1142,7 @@ impl SyncDb {
             .await?;
         } else {
             let _q = self.sql(
-                "UPDATE auto_reply_rules SET triggered_count = MAX(0, triggered_count - 1), last_triggered_at = ?2 WHERE id = ?1",
+                "UPDATE auto_reply_rules SET triggered_count = CASE WHEN triggered_count > 0 THEN triggered_count - 1 ELSE 0 END, last_triggered_at = ?2 WHERE id = ?1",
             );
             sqlx::query(&_q)
             .bind(id)
@@ -1709,7 +1709,8 @@ impl SyncDb {
             "web" => "UPDATE fake_notifications SET fired_web = 1 WHERE id = ?1",
             _ => "UPDATE fake_notifications SET fired_desktop = 1, fired_web = 1 WHERE id = ?1",
         };
-        sqlx::query(sql).bind(id).execute(&self.pool).await?;
+        let q = self.sql(sql);
+        sqlx::query(&q).bind(id).execute(&self.pool).await?;
         Ok(())
     }
 
@@ -1753,7 +1754,8 @@ impl SyncDb {
     ) -> Result<i64> {
         let now = Utc::now().timestamp();
         if user_id != 0 {
-            let existing: Option<i64> = sqlx::query_scalar("SELECT id FROM tg_accounts WHERE user_id = ?1 LIMIT 1")
+            let _q = self.sql("SELECT id FROM tg_accounts WHERE user_id = ?1 LIMIT 1");
+            let existing: Option<i64> = sqlx::query_scalar(&_q)
                 .bind(user_id)
                 .fetch_optional(&self.pool)
                 .await?;
