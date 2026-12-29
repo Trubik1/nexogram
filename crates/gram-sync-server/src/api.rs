@@ -275,6 +275,12 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(delete_scheduled_online_handler),
         )
         .route(
+            "/api/v1/scheduled-online",
+            get(list_scheduled_online_handler)
+                .post(create_scheduled_online_handler)
+                .delete(delete_scheduled_online_handler),
+        )
+        .route(
             "/api/v1/online-tracker",
             get(list_online_tracker_handler)
                 .post(track_user_handler)
@@ -3472,6 +3478,7 @@ mod tests {
 
         // 7. DELETE removes the task
         let del = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("DELETE")
@@ -3488,6 +3495,58 @@ mod tests {
         )
         .unwrap();
         assert_eq!(del_body["ok"], true);
+
+        // 8. Android client alias /api/v1/scheduled-online supports POST / GET / DELETE
+        let alias_create = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/scheduled-online")
+                    .header("Authorization", "Bearer super-secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"execute_at_unix":1700000300,"duration_sec":15,"label":"Alias"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alias_create.status(), StatusCode::OK);
+        let alias_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(alias_create.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        let alias_id = alias_body["task"]["id"].as_i64().unwrap();
+
+        let alias_list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/scheduled-online")
+                    .header("Authorization", "Bearer super-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alias_list.status(), StatusCode::OK);
+        let alias_list_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(alias_list.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(alias_list_body["tasks"][0]["id"], alias_id);
+
+        let alias_del = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/scheduled-online?id={alias_id}"))
+                    .header("Authorization", "Bearer super-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alias_del.status(), StatusCode::OK);
     }
 
     #[tokio::test]
