@@ -3843,6 +3843,30 @@ mod tests {
 #[cfg(test)]
 mod api_helper_tests {
     use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn restore_accepts_legacy_backup_at_32_mib_and_rejects_one_byte_more() {
+        let app = build_router(auth_state("restore-test").await);
+        const LIMIT: usize = 32 * 1024 * 1024;
+        for (size, expected) in [
+            (LIMIT, StatusCode::OK),
+            (LIMIT + 1, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            // Whitespace keeps both bodies valid JSON and the same logical backup.
+            let mut payload = br#"{"events":[]}"#.to_vec();
+            payload.resize(size, b' ');
+            let request = Request::post("/api/v1/backup/restore")
+                .header(header::AUTHORIZATION, "Bearer restore-test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "body size {size}");
+        }
+    }
 
     async fn auth_state(token: &str) -> AppState {
         let db = SyncDb::connect("sqlite::memory:")
