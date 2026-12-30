@@ -1,3 +1,6 @@
+mod archive;
+pub(crate) use archive::ArchivePeer;
+
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use gram_protocol::{ArchivedMessageEvent, MessageEventKind, PushEventItem, VaultMediaRef};
@@ -7,6 +10,14 @@ use sqlx::{any::AnyPoolOptions, AnyPool, Row};
 pub struct SyncDb {
     pool: AnyPool,
     is_postgres: bool,
+}
+
+fn validate_backup_scope(owner: i64, dialog: i64, chat: i64) -> Result<()> {
+    anyhow::ensure!(
+        (owner == 0 && dialog == 0) || (owner > 0 && chat > 0 && dialog.checked_abs() == Some(chat)),
+        "inconsistent backup account or dialog"
+    );
+    Ok(())
 }
 
 fn rewrite_placeholders(is_pg: bool, sql: &str) -> String {
@@ -83,6 +94,7 @@ impl SyncDb {
 
         let db = Self { pool, is_postgres };
         db.migrate().await?;
+        db.migrate_archive_scope().await?;
         Ok(db)
     }
 
@@ -428,7 +440,7 @@ impl SyncDb {
 
     pub async fn cache_message(
         &self,
-        chat_id: i64,
+        peer: ArchivePeer,
         message_id: i32,
         sender_id: i64,
         text: &str,
@@ -447,21 +459,22 @@ impl SyncDb {
 
         let _q = self.sql(
             r#"
-            INSERT INTO cached_messages (
+            INSERT INTO watched_messages (
                 chat_id, message_id, sender_id, text,
-                vault_chat_id, vault_message_id, media_kind, file_name, message_date
+                vault_chat_id, vault_message_id, media_kind, file_name, message_date,
+                owner_user_id, dialog_id, is_channel
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-            ON CONFLICT(chat_id, message_id) DO UPDATE SET
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            ON CONFLICT(owner_user_id, dialog_id, message_id) DO UPDATE SET
                 text = excluded.text,
-                vault_chat_id = COALESCE(excluded.vault_chat_id, cached_messages.vault_chat_id),
-                vault_message_id = COALESCE(excluded.vault_message_id, cached_messages.vault_message_id),
-                media_kind = COALESCE(excluded.media_kind, cached_messages.media_kind),
-                file_name = COALESCE(excluded.file_name, cached_messages.file_name);
+                vault_chat_id = COALESCE(excluded.vault_chat_id, watched_messages.vault_chat_id),
+                vault_message_id = COALESCE(excluded.vault_message_id, watched_messages.vault_message_id),
+                media_kind = COALESCE(excluded.media_kind, watched_messages.media_kind),
+                file_name = COALESCE(excluded.file_name, watched_messages.file_name);
             "#,
         );
         sqlx::query(&_q)
-        .bind(chat_id)
+        .bind(peer.chat)
         .bind(message_id)
         .bind(sender_id)
         .bind(text)
@@ -470,6 +483,9 @@ impl SyncDb {
         .bind(v_kind)
         .bind(v_name)
         .bind(message_date.to_rfc3339())
+        .bind(peer.owner)
+        .bind(peer.dialog)
+        .bind(i32::from(peer.channel))
         .execute(&self.pool)
         .await?;
 
@@ -478,17 +494,19 @@ impl SyncDb {
 
     pub async fn record_edit(
         &self,
-        chat_id: i64,
+        peer: ArchivePeer,
         message_id: i32,
         new_text: &str,
     ) -> Result<Option<ArchivedMessageEvent>> {
+        let mut tx = self.pool.begin().await?;
         let _q = self.sql(
-            "SELECT sender_id, text, message_date FROM cached_messages WHERE chat_id = ?1 AND message_id = ?2",
+            "SELECT sender_id, text, message_date FROM watched_messages WHERE owner_user_id = ?1 AND dialog_id = ?2 AND message_id = ?3",
         );
         let existing = sqlx::query(&_q)
-        .bind(chat_id)
+        .bind(peer.owner)
+        .bind(peer.dialog)
         .bind(message_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
 
         let Some(row) = existing else {
@@ -504,37 +522,45 @@ impl SyncDb {
             return Ok(None);
         }
 
-        let _q = self.sql("UPDATE cached_messages SET text = ?1 WHERE chat_id = ?2 AND message_id = ?3");
-        sqlx::query(&_q)
+        let _q = self.sql("UPDATE watched_messages SET text = ?1 WHERE owner_user_id = ?2 AND dialog_id = ?3 AND message_id = ?4 AND text = ?5");
+        let updated = sqlx::query(&_q)
             .bind(new_text)
-            .bind(chat_id)
+            .bind(peer.owner)
+            .bind(peer.dialog)
             .bind(message_id)
-            .execute(&self.pool)
+            .bind(&old_text)
+            .execute(&mut *tx)
             .await?;
+        if updated.rows_affected() != 1 {
+            return Ok(None);
+        }
 
         let observed_at = Utc::now();
         let _q = self.sql(
             r#"
             INSERT INTO archived_events (
-                chat_id, message_id, sender_id, kind, text, new_text, message_date, observed_at
-            ) VALUES (?1, ?2, ?3, 'edited', ?4, ?5, ?6, ?7)
+                chat_id, message_id, sender_id, kind, text, new_text, message_date, observed_at, owner_user_id, dialog_id
+            ) VALUES (?1, ?2, ?3, 'edited', ?4, ?5, ?6, ?7, ?8, ?9)
             RETURNING seq
             "#,
         );
         let row = sqlx::query(&_q)
-        .bind(chat_id)
+        .bind(peer.chat)
         .bind(message_id)
         .bind(sender_id)
         .bind(&old_text)
         .bind(new_text)
         .bind(message_date.to_rfc3339())
         .bind(observed_at.to_rfc3339())
-        .fetch_one(&self.pool)
+        .bind(peer.owner)
+        .bind(peer.dialog)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
 
         Ok(Some(ArchivedMessageEvent {
             seq: row.get::<i64, _>(0),
-            chat_id,
+            chat_id: peer.chat,
             message_id,
             sender_id,
             kind: MessageEventKind::Edited,
@@ -548,35 +574,41 @@ impl SyncDb {
 
     pub async fn record_delete(
         &self,
-        chat_id: Option<i64>,
+        owner: i64,
+        channel_id: Option<i64>,
         message_id: i32,
-        vault_media: Option<VaultMediaRef>,
     ) -> Result<Option<ArchivedMessageEvent>> {
-        let row = match chat_id {
-            Some(cid) => {
-                let _q = self.sql(
-                    "SELECT chat_id, sender_id, text, vault_chat_id, vault_message_id, media_kind, file_name, message_date FROM cached_messages WHERE chat_id = ?1 AND message_id = ?2",
-                );
-                sqlx::query(&_q)
-                .bind(cid)
-                .bind(message_id)
-                .fetch_optional(&self.pool)
-                .await?
-            }
-            None => {
-                let _q = self.sql(
-                    "SELECT chat_id, sender_id, text, vault_chat_id, vault_message_id, media_kind, file_name, message_date FROM cached_messages WHERE message_id = ?1 LIMIT 1",
-                );
-                sqlx::query(&_q)
-                .bind(message_id)
-                .fetch_optional(&self.pool)
-                .await?
-            }
-        };
-
-        let Some(row) = row else {
+        // A non-channel update carries no dialog id. Do not select an arbitrary channel
+        // or another owner's row with the same Telegram message number.
+        let mut tx = self.pool.begin().await?;
+        let sql = self.sql(
+            "SELECT chat_id, dialog_id, sender_id, text, vault_chat_id, vault_message_id,
+                    media_kind, file_name, message_date FROM watched_messages
+             WHERE owner_user_id = ?1 AND message_id = ?2 AND is_channel = ?3
+               AND (?4 = 0 OR chat_id = ?4) LIMIT 2",
+        );
+        let rows = sqlx::query(&sql)
+            .bind(owner)
+            .bind(message_id)
+            .bind(i32::from(channel_id.is_some()))
+            .bind(channel_id.unwrap_or_default())
+            .fetch_all(&mut *tx)
+            .await?;
+        let [row] = rows.as_slice() else {
             return Ok(None);
         };
+        let dialog: i64 = row.try_get("dialog_id")?;
+        let take = self.sql("DELETE FROM watched_messages
+            WHERE owner_user_id = ?1 AND dialog_id = ?2 AND message_id = ?3");
+        let taken = sqlx::query(&take)
+            .bind(owner)
+            .bind(dialog)
+            .bind(message_id)
+            .execute(&mut *tx)
+            .await?;
+        if taken.rows_affected() != 1 {
+            return Ok(None);
+        }
 
         let resolved_chat_id: i64 = row.get("chat_id");
         let sender_id: i64 = row.get("sender_id");
@@ -585,7 +617,7 @@ impl SyncDb {
         let message_date = DateTime::parse_from_rfc3339(&message_date_str)?.with_timezone(&Utc);
         let observed_at = Utc::now();
 
-        let cached_vault = match (
+        let vault_media = match (
             row.get::<Option<i64>, _>("vault_chat_id"),
             row.get::<Option<i32>, _>("vault_message_id"),
             row.get::<Option<String>, _>("media_kind"),
@@ -598,19 +630,6 @@ impl SyncDb {
             }),
             _ => None,
         };
-        let mut vault_media = vault_media.or(cached_vault);
-        if vault_media.is_none() {
-            if let Ok(Some((mime, _))) = self.get_message_media(resolved_chat_id, message_id).await {
-                let kind = if mime == "image/webp" { "sticker" } else { "photo" };
-                vault_media = Some(VaultMediaRef {
-                    vault_chat_id: resolved_chat_id,
-                    vault_message_id: message_id,
-                    media_kind: kind.to_string(),
-                    file_name: None,
-                });
-            }
-        }
-
         let (v_chat, v_msg, v_kind, v_name) = match &vault_media {
             Some(v) => (
                 Some(v.vault_chat_id),
@@ -626,8 +645,8 @@ impl SyncDb {
             INSERT INTO archived_events (
                 chat_id, message_id, sender_id, kind, text,
                 vault_chat_id, vault_message_id, media_kind, file_name,
-                message_date, observed_at
-            ) VALUES (?1, ?2, ?3, 'deleted', ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                message_date, observed_at, owner_user_id, dialog_id
+            ) VALUES (?1, ?2, ?3, 'deleted', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
             RETURNING seq
             "#,
         );
@@ -642,8 +661,11 @@ impl SyncDb {
         .bind(v_name)
         .bind(message_date.to_rfc3339())
         .bind(observed_at.to_rfc3339())
-        .fetch_one(&self.pool)
+        .bind(owner)
+        .bind(dialog)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
 
         Ok(Some(ArchivedMessageEvent {
             seq: row.get::<i64, _>(0),
@@ -660,66 +682,69 @@ impl SyncDb {
     }
 
     pub async fn fetch_since(&self, since_seq: i64, limit: i64) -> Result<(Vec<ArchivedMessageEvent>, bool)> {
-        let _q = self.sql(
-            r#"
-            SELECT seq, chat_id, message_id, sender_id, kind, text, new_text,
-                   vault_chat_id, vault_message_id, media_kind, file_name,
-                   message_date, observed_at
-            FROM archived_events
-            WHERE seq > ?1
-            ORDER BY seq ASC
-            LIMIT ?2
-            "#,
-        );
-        let rows = sqlx::query(&_q)
-        .bind(since_seq)
-        .bind(limit + 1)
-        .fetch_all(&self.pool)
-        .await?;
+        self.sync_page(since_seq, limit, None).await
+    }
+
+    /// The unfiltered feed is the original desktop protocol. Scoped pages use signed
+    /// Telegram dialog ids. Owner zero selects old rows without a verified owner.
+    pub async fn sync_page(
+        &self, since_seq: i64, limit: i64, owner: Option<i64>,
+    ) -> Result<(Vec<ArchivedMessageEvent>, bool)> {
+        let id = if owner.is_some_and(|id| id > 0) { "dialog_id" } else { "chat_id" };
+        let filter = if owner.is_some() { " AND owner_user_id = ?3" } else { "" };
+        let sql = self.sql(&format!(
+            "SELECT seq, {id} AS chat_id, message_id, sender_id, kind, text, new_text,
+                    vault_chat_id, vault_message_id, media_kind, file_name, message_date, observed_at
+             FROM archived_events WHERE seq > ?1{filter} ORDER BY seq ASC LIMIT ?2",
+        ));
+        let mut query = sqlx::query(&sql).bind(since_seq).bind(limit + 1);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
 
         let has_more = rows.len() as i64 > limit;
-        let mut events = Vec::with_capacity(rows.len().min(limit as usize));
-
-        for row in rows.into_iter().take(limit as usize) {
-            let kind_str: String = row.get("kind");
-            let kind = match kind_str.as_str() {
-                "edited" => MessageEventKind::Edited,
-                _ => MessageEventKind::Deleted,
-            };
-
-            let vault_chat_id: Option<i64> = row.get("vault_chat_id");
-            let vault_message_id: Option<i32> = row.get("vault_message_id");
-            let media_kind: Option<String> = row.get("media_kind");
-            let file_name: Option<String> = row.get("file_name");
-
-            let vault_media = match (vault_chat_id, vault_message_id, media_kind) {
-                (Some(vc), Some(vm), Some(mk)) => Some(VaultMediaRef {
-                    vault_chat_id: vc,
-                    vault_message_id: vm,
-                    media_kind: mk,
-                    file_name,
-                }),
-                _ => None,
-            };
-
-            let msg_date_str: String = row.get("message_date");
-            let obs_str: String = row.get("observed_at");
-
-            events.push(ArchivedMessageEvent {
-                seq: row.get("seq"),
-                chat_id: row.get("chat_id"),
-                message_id: row.get("message_id"),
-                sender_id: row.get("sender_id"),
-                kind,
-                text: row.get("text"),
-                new_text: row.get("new_text"),
-                vault_media,
-                message_date: DateTime::parse_from_rfc3339(&msg_date_str)?.with_timezone(&Utc),
-                observed_at: DateTime::parse_from_rfc3339(&obs_str)?.with_timezone(&Utc),
-            });
-        }
-
+        let events = rows.iter().take(limit as usize).map(Self::decode_event).collect::<Result<_>>()?;
         Ok((events, has_more))
+    }
+
+    fn decode_event(row: &sqlx::any::AnyRow) -> Result<ArchivedMessageEvent> {
+        let kind_str: String = row.get("kind");
+        let kind = match kind_str.as_str() {
+            "edited" => MessageEventKind::Edited,
+            _ => MessageEventKind::Deleted,
+        };
+
+        let vault_chat_id: Option<i64> = row.get("vault_chat_id");
+        let vault_message_id: Option<i32> = row.get("vault_message_id");
+        let media_kind: Option<String> = row.get("media_kind");
+        let file_name: Option<String> = row.get("file_name");
+
+        let vault_media = match (vault_chat_id, vault_message_id, media_kind) {
+            (Some(vc), Some(vm), Some(mk)) => Some(VaultMediaRef {
+                vault_chat_id: vc,
+                vault_message_id: vm,
+                media_kind: mk,
+                file_name,
+            }),
+            _ => None,
+        };
+
+        let msg_date_str: String = row.get("message_date");
+        let obs_str: String = row.get("observed_at");
+
+        Ok(ArchivedMessageEvent {
+            seq: row.get("seq"),
+            chat_id: row.get("chat_id"),
+            message_id: row.get("message_id"),
+            sender_id: row.get("sender_id"),
+            kind,
+            text: row.get("text"),
+            new_text: row.get("new_text"),
+            vault_media,
+            message_date: DateTime::parse_from_rfc3339(&msg_date_str)?.with_timezone(&Utc),
+            observed_at: DateTime::parse_from_rfc3339(&obs_str)?.with_timezone(&Utc),
+        })
     }
 
     pub async fn count_archived(&self) -> Result<i64> {
@@ -742,7 +767,7 @@ impl SyncDb {
         let _q = self.sql(
             r#"
             SELECT seq FROM archived_events
-            WHERE chat_id = ?1 AND message_id = ?2 AND kind = ?3 AND text = ?4
+            WHERE owner_user_id = 0 AND chat_id = ?1 AND message_id = ?2 AND kind = ?3 AND text = ?4
             LIMIT 1
             "#,
         );
@@ -782,7 +807,9 @@ impl SyncDb {
             }
         }
         if vault_media.is_none() {
-            if let Ok(Some((mime, _))) = self.get_message_media(item.chat_id, item.message_id).await {
+            let lookup = self.sql("SELECT mime_type FROM message_media WHERE chat_id = ?1 AND message_id = ?2");
+            if let Some(row) = sqlx::query(&lookup).bind(item.chat_id).bind(item.message_id).fetch_optional(&self.pool).await? {
+                let mime: String = row.try_get("mime_type")?;
                 let kind = if mime == "image/webp" { "sticker" } else { "photo" };
                 vault_media = Some(VaultMediaRef {
                     vault_chat_id: item.chat_id,
@@ -1158,7 +1185,8 @@ impl SyncDb {
             return Ok(false);
         }
         let _q = self.sql(
-            "SELECT 1 FROM cached_messages WHERE chat_id = ?1 AND sender_id = ?2 LIMIT 1",
+            "SELECT 1 FROM watched_messages WHERE dialog_id = ?1 AND sender_id = ?2 AND owner_user_id = ?2
+             UNION ALL SELECT 1 FROM cached_messages WHERE chat_id = ?1 AND sender_id = ?2 LIMIT 1",
         );
         let row = sqlx::query(&_q)
         .bind(chat_id)
@@ -1304,6 +1332,10 @@ impl SyncDb {
             .bind(chat_id)
             .execute(&self.pool)
             .await?;
+        for table in ["watched_messages", "watched_media"] {
+            let sql = self.sql(&format!("DELETE FROM {table} WHERE chat_id = ?1"));
+            sqlx::query(&sql).bind(chat_id).execute(&self.pool).await?;
+        }
         Ok(res.rows_affected())
     }
 
@@ -1373,15 +1405,22 @@ impl SyncDb {
         message_id: i32,
     ) -> Result<Option<(String, Vec<u8>)>> {
         let _q = self.sql(
-            "SELECT mime_type, media_blob FROM message_media WHERE chat_id = ?1 AND message_id = ?2",
+            "SELECT mime_type, media_blob FROM message_media WHERE chat_id = ?1 AND message_id = ?2
+             UNION ALL SELECT m.mime_type, m.media_blob FROM watched_media m
+             WHERE m.chat_id = ?1 AND m.message_id = ?2 AND EXISTS (
+                 SELECT 1 FROM archived_events a WHERE a.owner_user_id = m.owner_user_id
+                 AND a.dialog_id = m.dialog_id AND a.message_id = m.message_id AND a.kind = 'deleted'
+             ) LIMIT 2",
         );
-        let row = sqlx::query(&_q)
+        let rows = sqlx::query(&_q)
         .bind(chat_id)
         .bind(message_id)
-        .fetch_optional(&self.pool)
+        .fetch_all(&self.pool)
         .await?;
 
-        Ok(row.map(|r| {
+        // Old dashboard URLs have no account. Never pick an arbitrary colliding attachment.
+        if rows.len() != 1 { return Ok(None); }
+        Ok(rows.first().map(|r| {
             let mime: String = r.get("mime_type");
             let blob: Vec<u8> = r.get("media_blob");
             (mime, blob)
@@ -1516,26 +1555,38 @@ impl SyncDb {
         Ok(purged_total)
     }
 
-    pub async fn fetch_all_events_for_backup(&self) -> Result<Vec<ArchivedMessageEvent>> {
-        let (events, _) = self.fetch_since(0, 100_000).await?;
-        Ok(events)
+    pub async fn fetch_all_events_for_backup(&self) -> Result<Vec<BackupEvent>> {
+        let rows = sqlx::query("SELECT * FROM archived_events ORDER BY seq")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(|row| Ok(BackupEvent {
+            event: Self::decode_event(row)?,
+            owner_user_id: row.try_get("owner_user_id")?,
+            dialog_id: row.try_get("dialog_id")?,
+        })).collect()
     }
 
     pub async fn restore_backup(
         &self,
-        events: &[ArchivedMessageEvent],
+        events: &[BackupEvent],
         excluded_chats: &[i64],
     ) -> Result<usize> {
         let mut inserted = 0usize;
-        for ev in events {
+        let mut tx = self.pool.begin().await?;
+        for entry in events {
+            let ev = &entry.event;
+            validate_backup_scope(entry.owner_user_id, entry.dialog_id, ev.chat_id)?;
             let _q = self.sql(
-                "SELECT 1 FROM archived_events WHERE chat_id = ?1 AND message_id = ?2 AND observed_at = ?3 LIMIT 1",
+                "SELECT 1 FROM archived_events WHERE chat_id = ?1 AND message_id = ?2 AND observed_at = ?3
+                 AND owner_user_id = ?4 AND dialog_id = ?5 LIMIT 1",
             );
             let exists = sqlx::query(&_q)
             .bind(ev.chat_id)
             .bind(ev.message_id)
             .bind(ev.observed_at.to_rfc3339())
-            .fetch_optional(&self.pool)
+        .bind(entry.owner_user_id)
+        .bind(entry.dialog_id)
+            .fetch_optional(&mut *tx)
             .await?;
             if exists.is_some() {
                 continue;
@@ -1558,8 +1609,8 @@ impl SyncDb {
                 INSERT INTO archived_events (
                     chat_id, message_id, sender_id, kind, text, new_text,
                     vault_chat_id, vault_message_id, media_kind, file_name,
-                    message_date, observed_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                    message_date, observed_at, owner_user_id, dialog_id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                 "#,
             );
             sqlx::query(&_q)
@@ -1575,12 +1626,15 @@ impl SyncDb {
             .bind(fnm)
             .bind(ev.message_date.to_rfc3339())
             .bind(ev.observed_at.to_rfc3339())
-            .execute(&self.pool)
+        .bind(entry.owner_user_id)
+        .bind(entry.dialog_id)
+            .execute(&mut *tx)
             .await?;
             inserted += 1;
         }
+        tx.commit().await?;
         for &cid in excluded_chats {
-            let _ = self.set_chat_excluded(cid, true).await;
+            self.set_chat_excluded(cid, true).await?;
         }
         Ok(inserted)
     }
@@ -1610,10 +1664,16 @@ impl SyncDb {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
         let rows = sqlx::query(
             r#"
-            SELECT DISTINCT m.chat_id, m.message_id, m.mime_type, m.media_blob
+            SELECT DISTINCT m.chat_id, m.message_id, m.mime_type, m.media_blob,
+                CAST(0 AS BIGINT) AS owner_user_id, CAST(0 AS BIGINT) AS dialog_id
             FROM message_media m
             INNER JOIN archived_events a
-                ON a.chat_id = m.chat_id AND a.message_id = m.message_id
+                ON a.chat_id = m.chat_id AND a.message_id = m.message_id AND a.owner_user_id = 0
+            UNION
+            SELECT m.chat_id, m.message_id, m.mime_type, m.media_blob, m.owner_user_id, m.dialog_id
+            FROM watched_media m
+            INNER JOIN archived_events a
+                ON a.owner_user_id = m.owner_user_id AND a.dialog_id = m.dialog_id AND a.message_id = m.message_id AND a.kind = 'deleted'
             "#,
         )
         .fetch_all(&self.pool)
@@ -1624,6 +1684,8 @@ impl SyncDb {
             .map(|r| {
                 let blob: Vec<u8> = r.get("media_blob");
                 BackupMediaItem {
+                    owner_user_id: r.get("owner_user_id"),
+                    dialog_id: r.get("dialog_id"),
                     chat_id: r.get("chat_id"),
                     message_id: r.get("message_id"),
                     mime_type: r.get("mime_type"),
@@ -1637,15 +1699,28 @@ impl SyncDb {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
         let mut count = 0usize;
         for item in media {
-            if let Ok(bytes) = STANDARD.decode(&item.data_base64) {
-                if self
-                    .save_message_media(item.chat_id, item.message_id, &item.mime_type, &bytes)
-                    .await
-                    .is_ok()
-                {
-                    count += 1;
-                }
+            validate_backup_scope(item.owner_user_id, item.dialog_id, item.chat_id)?;
+            if self.is_chat_excluded(item.chat_id).await? {
+                continue;
             }
+            let bytes = STANDARD.decode(&item.data_base64)?;
+            if item.owner_user_id > 0 {
+                let exists = self.sql("SELECT 1 FROM archived_events WHERE owner_user_id = ?1
+                    AND dialog_id = ?2 AND message_id = ?3 AND kind = 'deleted' LIMIT 1");
+                if sqlx::query(&exists).bind(item.owner_user_id).bind(item.dialog_id)
+                    .bind(item.message_id).fetch_optional(&self.pool).await?.is_none() {
+                    continue;
+                }
+                let peer = if item.dialog_id < 0 {
+                    ArchivePeer::group(item.owner_user_id, item.chat_id)
+                } else {
+                    ArchivePeer::user(item.owner_user_id, item.chat_id)
+                };
+                self.save_watched_media(peer, item.message_id, &item.mime_type, &bytes).await?;
+            } else {
+                self.save_message_media(item.chat_id, item.message_id, &item.mime_type, &bytes).await?;
+            }
+            count += 1;
         }
         Ok(count)
     }
@@ -1837,7 +1912,21 @@ pub struct FakeNotification {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BackupEvent {
+    #[serde(flatten)]
+    pub event: ArchivedMessageEvent,
+    #[serde(default)]
+    pub owner_user_id: i64,
+    #[serde(default)]
+    pub dialog_id: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BackupMediaItem {
+    #[serde(default)]
+    pub owner_user_id: i64,
+    #[serde(default)]
+    pub dialog_id: i64,
     pub chat_id: i64,
     pub message_id: i32,
     pub mime_type: String,
@@ -1949,6 +2038,8 @@ mod tests {
             "tg_accounts",
             "tracked_users",
             "user_status_events",
+            "watched_media",
+            "watched_messages",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -1981,6 +2072,185 @@ mod tests {
         assert_eq!(table_names(&db).await, expected_tables());
         assert_eq!(db.count_archived().await.unwrap(), 0);
     }
+    #[tokio::test]
+    async fn upgrade_does_not_claim_rows_written_by_legacy_server() {
+        sqlx::any::install_default_drivers();
+        let db = SyncDb {
+            pool: AnyPoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap(),
+            is_postgres: false,
+        };
+        db.migrate().await.unwrap();
+        // Use the pre-upgrade INSERT itself, before the new client can use the owner column.
+        sqlx::query("INSERT INTO archived_events
+            (chat_id, message_id, sender_id, kind, text, message_date, observed_at)
+            VALUES (42, 17, 7, 'deleted', 'before upgrade', ?1, ?2)")
+            .bind(at(0).to_rfc3339()).bind(at(1).to_rfc3339())
+            .execute(&db.pool).await.unwrap();
+        db.migrate_archive_scope().await.unwrap();
+        let legacy = db.sync_page(0, 10, Some(0)).await.unwrap().0;
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].text, "before upgrade");
+        assert!(db.sync_page(0, 10, Some(5)).await.unwrap().0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn archive_backup_roundtrip_preserves_owner_dialog_and_attachment() {
+        let source = memory_db().await;
+        for (peer, text) in [
+            (ArchivePeer::user(7, 42), "one"),
+            (ArchivePeer::channel(7, 42), "two"),
+            (ArchivePeer::channel(8, 42), "three"),
+        ] {
+            source.cache_message(peer, 9, 5, text, None, at(1)).await.unwrap();
+            source.save_watched_media(peer, 9, "image/png", text.as_bytes()).await.unwrap();
+            source.record_delete(peer.owner, peer.channel.then_some(peer.chat), 9).await.unwrap().unwrap();
+        }
+        let backup = crate::api::BackupPayload {
+            events: source.fetch_all_events_for_backup().await.unwrap(),
+            excluded_chats: vec![],
+            media: source.fetch_all_media_for_backup().await.unwrap(),
+        };
+        let json = serde_json::to_value(&backup).unwrap();
+        assert_eq!(json["events"][0]["owner_user_id"], 7);
+        assert_eq!(json["events"][1]["dialog_id"], -42);
+        let payload: crate::api::BackupPayload = serde_json::from_value(json).unwrap();
+        let db = memory_db().await;
+        assert_eq!(db.restore_backup(&payload.events, &[]).await.unwrap(), 3);
+        assert_eq!(db.restore_backup(&payload.events, &[]).await.unwrap(), 0);
+        assert_eq!(db.restore_backup_media(&payload.media).await.unwrap(), 3);
+        assert_eq!(db.sync_page(0, 100, Some(7)).await.unwrap().0.len(), 2);
+        assert_eq!(db.sync_page(0, 100, Some(8)).await.unwrap().0.len(), 1);
+        assert!(db.sync_page(0, 100, Some(0)).await.unwrap().0.is_empty());
+        for (owner, dialog, text) in [(7, 42, "one"), (7, -42, "two"), (8, -42, "three")] {
+            assert_eq!(db.archived_media(owner, dialog, 9).await.unwrap().unwrap().1, text.as_bytes());
+        }
+        assert!(db.archived_media(8, 42, 9).await.unwrap().is_none());
+        assert!(db.get_message_media(42, 9).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_backup_never_claims_an_owner_and_invalid_scope_rolls_back() {
+        let raw = serde_json::json!({
+            "events": [{
+                "seq": 5, "chat_id": 88, "message_id": 7, "sender_id": 77, "text": "old",
+                "kind": "deleted", "new_text": null, "vault_media": null,
+                "message_date": at(0), "observed_at": at(1)
+            }],
+            "media": [{"chat_id":88,"message_id":7,"mime_type":"image/png","data_base64":"YWJj"}]
+        });
+        let mut payload: crate::api::BackupPayload = serde_json::from_value(raw).unwrap();
+        let db = memory_db().await;
+        let mut invalid = payload.events[0].clone();
+        invalid.owner_user_id = 5;
+        invalid.dialog_id = 99;
+        payload.events.push(invalid);
+        assert!(db.restore_backup(&payload.events, &[]).await.is_err());
+        assert_eq!(db.count_archived().await.unwrap(), 0);
+        payload.events.pop();
+        assert_eq!(db.restore_backup(&payload.events, &[]).await.unwrap(), 1);
+        assert_eq!(db.restore_backup_media(&payload.media).await.unwrap(), 1);
+        assert_eq!(db.sync_page(0, 10, Some(0)).await.unwrap().0[0].text, "old");
+        assert!(db.sync_page(0, 10, Some(5)).await.unwrap().0.is_empty());
+        assert_eq!(db.get_message_media(88, 7).await.unwrap().unwrap().1, b"abc");
+    }
+
+    #[tokio::test]
+    async fn failed_archive_insert_keeps_the_cached_message_for_retry() {
+        let db = memory_db().await;
+        db.cache_message(ArchivePeer::user(5, 6), 7, 6, "still here", None, at(2)).await.unwrap();
+        sqlx::query("CREATE TRIGGER reject_insert BEFORE INSERT ON archived_events
+            BEGIN SELECT RAISE(ABORT, 'test write failure'); END").execute(&db.pool).await.unwrap();
+        assert!(db.record_delete(5, None, 7).await.is_err());
+        assert!(db.record_edit(ArchivePeer::user(5, 6), 7, "lost").await.is_err());
+        sqlx::query("DROP TRIGGER reject_insert").execute(&db.pool).await.unwrap();
+        let event = db.record_delete(5, None, 7).await.unwrap().unwrap();
+        assert_eq!(event.text, "still here");
+    }
+
+    #[tokio::test]
+    async fn private_deletes_do_not_consume_a_channel_or_another_accounts_message() {
+        let db = memory_db().await;
+        for (peer, text) in [
+            (ArchivePeer::user(11, 42), "user A"),
+            (ArchivePeer::channel(11, 42), "channel"),
+            (ArchivePeer::user(22, 42), "user B"),
+        ] {
+            db.cache_message(peer, 15, 42, text, None, at(1)).await.unwrap();
+        }
+        let a = db.record_delete(11, None, 15).await.unwrap().unwrap();
+        assert_eq!(a.text, "user A");
+        assert!(db.record_delete(11, None, 15).await.unwrap().is_none());
+        let b = db.record_delete(22, None, 15).await.unwrap().unwrap();
+        assert_eq!(b.text, "user B");
+        let c = db.record_delete(11, Some(42), 15).await.unwrap().unwrap();
+        assert_eq!(c.text, "channel");
+        assert_eq!(c.chat_id, 42, "legacy clients keep the raw peer id");
+        let (first, more) = db.sync_page(0, 1, Some(11)).await.unwrap();
+        assert!(more);
+        assert_eq!(first, vec![a.clone()]);
+        let (last, more) = db.sync_page(a.seq, 1, Some(11)).await.unwrap();
+        assert!(!more);
+        assert_eq!(last[0].chat_id, -42);
+        assert_eq!(last[0].seq, c.seq);
+        assert_eq!(db.sync_page(0, 10, Some(22)).await.unwrap().0, vec![b]);
+        assert_eq!(db.fetch_since(0, 10).await.unwrap().0.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn archive_scope_migration_is_repeatable_and_keeps_unassigned_history_separate() {
+        let db = memory_db().await;
+        db.insert_pushed_event(&pushed(15, 29, MessageEventKind::Deleted, "old")).await.unwrap();
+        db.migrate_archive_scope().await.unwrap();
+        assert!(db.sync_page(0, 10, Some(11)).await.unwrap().0.is_empty());
+        assert_eq!(db.sync_page(0, 10, Some(0)).await.unwrap().0[0].text, "old");
+        let peer = ArchivePeer::group(11, 15);
+        db.cache_message(peer, 29, 100, "v1", None, at(1)).await.unwrap();
+        assert!(db.record_edit(ArchivePeer::user(11, 15), 29, "wrong").await.unwrap().is_none());
+        db.record_edit(peer, 29, "v2").await.unwrap().unwrap();
+        db.record_delete(11, None, 29).await.unwrap().unwrap();
+        let scoped = db.sync_page(0, 10, Some(11)).await.unwrap().0;
+        assert_eq!(scoped.len(), 2);
+        assert!(scoped.iter().all(|e| e.chat_id == -15));
+        assert_eq!(scoped[0].text, "v1");
+        assert_eq!(scoped[1].text, "v2");
+        assert_eq!(db.sync_page(0, 10, Some(0)).await.unwrap().0.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ambiguous_nonchannel_updates_never_guess_a_dialog() {
+        let db = memory_db().await;
+        for id in [42, 43] {
+            db.cache_message(ArchivePeer::user(3, id), 10, id, "cached", None, at(2)).await.unwrap();
+        }
+        assert!(db.record_delete(3, None, 10).await.unwrap().is_none());
+        assert_eq!(db.count_archived().await.unwrap(), 0);
+        db.purge_chat_events(42).await.unwrap();
+        assert_eq!(db.record_delete(3, None, 10).await.unwrap().unwrap().chat_id, 43);
+    }
+
+    #[tokio::test]
+    async fn media_requires_a_matching_owner_and_signed_dialog_for_a_deleted_event() {
+        let db = memory_db().await;
+        for (peer, bytes) in [
+            (ArchivePeer::user(7, 42), "A"),
+            (ArchivePeer::user(8, 42), "B"),
+            (ArchivePeer::channel(7, 42), "C"),
+        ] {
+            db.cache_message(peer, 8, 101, "photo", None, at(1)).await.unwrap();
+            db.save_watched_media(peer, 8, "image/jpeg", bytes.as_bytes()).await.unwrap();
+        }
+        assert!(db.archived_media(7, 42, 8).await.unwrap().is_none());
+        for (owner, channel, dialog, bytes) in [
+            (7, None, 42, "A"), (8, None, 42, "B"), (7, Some(42), -42, "C")
+        ] {
+            db.record_delete(owner, channel, 8).await.unwrap().unwrap();
+            assert_eq!(db.archived_media(owner, dialog, 8).await.unwrap().unwrap().1, bytes.as_bytes());
+        }
+        assert!(db.archived_media(8, -42, 8).await.unwrap().is_none());
+        assert!(db.archived_media(101, 42, 8).await.unwrap().is_none());
+        db.purge_chat_events(42).await.unwrap();
+        assert!(db.archived_media(7, -42, 8).await.unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn cached_message_delete_archives_text_and_vault_media() {
@@ -1991,18 +2261,19 @@ mod tests {
             media_kind: "voice".to_string(),
             file_name: Some("audio.ogg".to_string()),
         };
-        db.cache_message(-100123, 42, 777, "burn after reading", Some(&media), at(5))
+        db.cache_message(ArchivePeer::channel(10, 100123), 42, 777, "burn after reading", Some(&media), at(5))
             .await
             .unwrap();
 
         let event = db
-            .record_delete(Some(-100123), 42, None)
+            .record_delete(10, Some(100123), 42)
             .await
             .unwrap()
             .expect("cached message should be archived on delete");
 
         assert_eq!(event.kind, MessageEventKind::Deleted);
-        assert_eq!(event.chat_id, -100123);
+        assert_eq!(event.chat_id, 100123);
+        assert_eq!(db.sync_page(0, 10, Some(10)).await.unwrap().0[0].chat_id, -100123);
         assert_eq!(event.message_id, 42);
         assert_eq!(event.sender_id, 777);
         assert_eq!(event.text, "burn after reading");
@@ -2024,15 +2295,15 @@ mod tests {
     async fn record_delete_without_cached_message_archives_nothing() {
         let db = memory_db().await;
 
-        assert!(db.record_delete(Some(1), 999, None).await.unwrap().is_none());
-        assert!(db.record_delete(None, 999, None).await.unwrap().is_none());
+        assert!(db.record_delete(10, Some(1), 999).await.unwrap().is_none());
+        assert!(db.record_delete(10, None, 999).await.unwrap().is_none());
         assert_eq!(db.count_archived().await.unwrap(), 0);
 
-        db.cache_message(7, 3, 8, "known", None, at(1))
+        db.cache_message(ArchivePeer::user(10, 7), 3, 8, "known", None, at(1))
             .await
             .unwrap();
         let event = db
-            .record_delete(None, 3, None)
+            .record_delete(10, None, 3)
             .await
             .unwrap()
             .expect("chat id should be resolved from cache");
@@ -2044,19 +2315,19 @@ mod tests {
     async fn record_edit_skips_noops_and_updates_cache() {
         let db = memory_db().await;
 
-        assert!(db.record_edit(5, 1, "revised").await.unwrap().is_none());
+        assert!(db.record_edit(ArchivePeer::user(10, 5), 1, "revised").await.unwrap().is_none());
 
-        db.cache_message(5, 1, 9, "original", None, at(2))
+        db.cache_message(ArchivePeer::user(10, 5), 1, 9, "original", None, at(2))
             .await
             .unwrap();
         assert!(db
-            .record_edit(5, 1, "original")
+            .record_edit(ArchivePeer::user(10, 5), 1, "original")
             .await
             .unwrap()
             .is_none());
 
         let event = db
-            .record_edit(5, 1, "revised")
+            .record_edit(ArchivePeer::user(10, 5), 1, "revised")
             .await
             .unwrap()
             .expect("changed text should produce an event");
@@ -2067,7 +2338,7 @@ mod tests {
         assert_eq!(db.count_archived().await.unwrap(), 1);
 
         let deleted = db
-            .record_delete(Some(5), 1, None)
+            .record_delete(10, None, 1)
             .await
             .unwrap()
             .expect("message still cached");

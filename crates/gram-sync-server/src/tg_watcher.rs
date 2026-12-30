@@ -1,4 +1,4 @@
-use crate::{config::ServerConfig, db::SyncDb};
+use crate::{config::ServerConfig, db::{ArchivePeer, SyncDb}};
 use anyhow::{Context, Result};
 use gram_protocol::{ArchivedMessageEvent, VaultMediaRef};
 use grammers_client::{
@@ -320,9 +320,33 @@ async fn resolve_vault_chat(client: &Client, vault_channel_id: Option<i64>) -> O
     None
 }
 
+fn persistent_message(ttl: Option<i32>, media: Option<&grammers_tl_types::enums::MessageMedia>) -> bool {
+    use grammers_tl_types::enums::MessageMedia;
+    let media_ttl = match media {
+        Some(MessageMedia::Photo(photo)) => photo.ttl_seconds,
+        Some(MessageMedia::Document(doc)) => doc.ttl_seconds,
+        _ => None,
+    };
+    ttl.unwrap_or(0) == 0 && media_ttl.unwrap_or(0) == 0
+}
+
+fn archive_eligible(message: &Message) -> bool {
+    message.raw_action.is_none() && message.id() > 0 &&
+        persistent_message(message.raw.ttl_period, message.raw.media.as_ref())
+}
+
+fn archive_peer(owner: i64, chat: &Chat) -> ArchivePeer {
+    match chat {
+        Chat::User(_) => ArchivePeer::user(owner, chat.id()),
+        Chat::Group(group) if !group.is_megagroup() => ArchivePeer::group(owner, chat.id()),
+        Chat::Group(_) | Chat::Channel(_) => ArchivePeer::channel(owner, chat.id()),
+    }
+}
+
 async fn maybe_cache_media_bytes(
     client: &Client,
     db: &SyncDb,
+    peer: ArchivePeer,
     msg: &Message,
 ) -> Option<(&'static str, Option<String>)> {
     let media = msg.media()?;
@@ -369,7 +393,7 @@ async fn maybe_cache_media_bytes(
     let downloadable = grammers_client::types::Downloadable::Media(media);
     let mut iter = client.iter_download(&downloadable);
     let mut buf = Vec::new();
-    while let Ok(Some(chunk)) = iter.next().await {
+    while let Some(chunk) = iter.next().await.ok()? {
         if buf.len() + chunk.len() > 4 * 1024 * 1024 {
             return None;
         }
@@ -380,7 +404,7 @@ async fn maybe_cache_media_bytes(
     }
 
     if let Err(err) = db
-        .save_message_media(msg.chat().id(), msg.id(), mime_type, &buf)
+        .save_watched_media(peer, msg.id(), mime_type, &buf)
         .await
     {
         warn!(?err, msg_id = msg.id(), "Failed to save cached message media");
@@ -552,9 +576,16 @@ async fn run_watcher_for_account(
             return Ok(());
         }
 
-        let mut self_user_id: i64 = 0;
-        if let Ok(me) = client.get_me().await {
-            self_user_id = me.id();
+        let me = match client.get_me().await {
+            Ok(me) => me,
+            Err(err) => {
+                warn!(?err, account_id, "Cannot identify archive owner; reconnecting");
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                continue;
+            }
+        };
+        let self_user_id = me.id();
+        {
             let acc_label = format_account_label(&me);
             let username = me.username().unwrap_or("");
             let full_name = me.full_name();
@@ -590,9 +621,12 @@ async fn run_watcher_for_account(
                 if count < 30 && !meta_db.is_chat_excluded(chat.id()).await.unwrap_or(false) {
                     let mut msgs = meta_client.iter_messages(chat).limit(30);
                     while let Ok(Some(m)) = msgs.next().await {
-                        let sender_id = m.sender().map(|s| s.id()).unwrap_or(0);
+                        if !archive_eligible(&m) {
+                            continue;
+                        }
+                        let sender_id = m.sender().map(|s| archive_peer(self_user_id, &s).dialog).unwrap_or(0);
                         let _ = meta_db
-                            .cache_message(chat.id(), m.id(), sender_id, m.text(), None, m.date())
+                            .cache_message(archive_peer(self_user_id, chat), m.id(), sender_id, m.text(), None, m.date())
                             .await;
                     }
                 }
@@ -667,40 +701,43 @@ async fn run_watcher_for_account(
                     if db.is_chat_excluded(chat_id).await.unwrap_or(false) {
                         continue;
                     }
-                    let sender_id = msg.sender().map(|s| s.id()).unwrap_or(0);
-                    let mut vault_ref = maybe_archive_media(
-                        &client,
-                        vault_chat.as_ref(),
-                        &msg,
-                        cfg.vault_archive_all,
-                    )
-                    .await;
-
-                    if let Some((media_kind, file_name)) =
-                        maybe_cache_media_bytes(&client, &db, &msg).await
-                    {
-                        if vault_ref.is_none() {
-                            vault_ref = Some(VaultMediaRef {
-                                vault_chat_id: chat_id,
-                                vault_message_id: msg.id(),
-                                media_kind: media_kind.to_string(),
-                                file_name,
-                            });
-                        }
-                    }
-
-                    if let Err(err) = db
-                        .cache_message(
-                            chat_id,
-                            msg.id(),
-                            sender_id,
-                            msg.text(),
-                            vault_ref.as_ref(),
-                            msg.date(),
+                    if archive_eligible(&msg) {
+                        let sender_id = msg.sender().map(|s| archive_peer(self_user_id, &s).dialog).unwrap_or(0);
+                        let peer = archive_peer(self_user_id, &msg.chat());
+                        let mut vault_ref = maybe_archive_media(
+                            &client,
+                            vault_chat.as_ref(),
+                            &msg,
+                            cfg.vault_archive_all,
                         )
-                        .await
-                    {
-                        warn!(?err, "Failed to cache incoming message");
+                        .await;
+
+                        if let Some((media_kind, file_name)) =
+                            maybe_cache_media_bytes(&client, &db, peer, &msg).await
+                        {
+                            if vault_ref.is_none() {
+                                vault_ref = Some(VaultMediaRef {
+                                    vault_chat_id: chat_id,
+                                    vault_message_id: msg.id(),
+                                    media_kind: media_kind.to_string(),
+                                    file_name,
+                                });
+                            }
+                        }
+
+                        if let Err(err) = db
+                            .cache_message(
+                                peer,
+                                msg.id(),
+                                sender_id,
+                                msg.text(),
+                                vault_ref.as_ref(),
+                                msg.date(),
+                            )
+                            .await
+                        {
+                            warn!(?err, "Failed to cache incoming message");
+                        }
                     }
 
                     // 24/7 Smart Auto-Reply & Trigger Engine (only non-outgoing DMs from real users)
@@ -720,11 +757,14 @@ async fn run_watcher_for_account(
                     }
                 }
                 Ok(Update::MessageEdited(msg)) => {
+                    if !archive_eligible(&msg) {
+                        continue;
+                    }
                     let chat_id = msg.chat().id();
                     if db.is_chat_excluded(chat_id).await.unwrap_or(false) {
                         continue;
                     }
-                    match db.record_edit(chat_id, msg.id(), msg.text()).await {
+                    match db.record_edit(archive_peer(self_user_id, &msg.chat()), msg.id(), msg.text()).await {
                         Ok(Some(event)) => {
                             let _ = tx.send(event);
                         }
@@ -740,7 +780,7 @@ async fn run_watcher_for_account(
                         }
                     }
                     for msg_id in deletion.messages() {
-                        match db.record_delete(chat_id, *msg_id, None).await {
+                        match db.record_delete(self_user_id, chat_id, *msg_id).await {
                             Ok(Some(event)) => {
                                 let _ = tx.send(event);
                             }
@@ -883,6 +923,21 @@ mod tests {
     use super::classify_media;
     use grammers_client::types::{media, Media};
     use grammers_tl_types as tl;
+
+    #[test]
+    fn archive_excludes_ttl_and_view_once_media() {
+        assert!(super::persistent_message(None, None));
+        assert!(!super::persistent_message(Some(20), None));
+        let pic = tl::enums::MessageMedia::Photo(tl::types::MessageMediaPhoto {
+            spoiler: false, photo: None, ttl_seconds: Some(i32::MAX),
+        });
+        assert!(!super::persistent_message(None, Some(&pic)));
+        let voice = tl::enums::MessageMedia::Document(tl::types::MessageMediaDocument {
+            nopremium: false, spoiler: false, video: false, round: false, voice: true,
+            document: None, alt_document: None, ttl_seconds: Some(5),
+        });
+        assert!(!super::persistent_message(None, Some(&voice)));
+    }
 
     fn doc_media(
         mime_type: &str,

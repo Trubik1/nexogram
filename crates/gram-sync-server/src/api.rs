@@ -24,8 +24,117 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use tokio::sync::broadcast;
+
+type HmacSha256 = Hmac<Sha256>;
+const SESSION_TTL_SECS: i64 = 365 * 24 * 60 * 60;
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(LUT[(b >> 4) as usize] as char);
+        out.push(LUT[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn session_hmac_hex(auth_token: &str, payload: &str) -> String {
+    let mut key_mac = HmacSha256::new_from_slice(auth_token.as_bytes())
+        .expect("HMAC accepts keys of any length");
+    key_mac.update(b"nexogram-session-key-v1");
+    let derived_key = key_mac.finalize().into_bytes();
+
+    let mut mac = HmacSha256::new_from_slice(&derived_key)
+        .expect("HMAC accepts keys of any length");
+    mac.update(payload.as_bytes());
+    hex_encode(&mac.finalize().into_bytes())
+}
+
+fn sign_session_cookie(auth_token: &str, expires_unix: i64, nonce: &str) -> String {
+    let payload = format!("v1.{expires_unix}.{nonce}");
+    let sig = session_hmac_hex(auth_token, &payload);
+    format!("{payload}.{sig}")
+}
+
+fn verify_session_cookie(auth_token: &str, cookie: &str, now_unix: i64) -> bool {
+    let mut parts = cookie.split('.');
+    let (Some(ver), Some(exp_s), Some(nonce), Some(sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if ver != "v1" || nonce.is_empty() || nonce.len() > 32 {
+        return false;
+    }
+    if !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Ok(exp) = exp_s.parse::<i64>() else {
+        return false;
+    };
+    if exp <= now_unix {
+        return false;
+    }
+    let payload = format!("v1.{exp}.{nonce}");
+    let expected = session_hmac_hex(auth_token, &payload);
+    bool::from(expected.as_bytes().ct_eq(sig.as_bytes()))
+}
+
+fn url_decode_form_value(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(h), Some(l)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_login_token(headers: &HeaderMap, body: &[u8]) -> Option<String> {
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if ct.to_ascii_lowercase().starts_with("application/x-www-form-urlencoded") {
+        let form = std::str::from_utf8(body).ok()?;
+        for pair in form.split('&') {
+            let mut kv = pair.splitn(2, '=');
+            let k = kv.next()?;
+            let v = kv.next().unwrap_or("");
+            if k == "password" || k == "token" {
+                return Some(url_decode_form_value(v));
+            }
+        }
+        return None;
+    }
+    let req: LoginRequest = serde_json::from_slice(body).ok()?;
+    Some(req.token)
+}
 
 #[derive(Clone)]
 pub struct RateLimiter {
@@ -92,6 +201,7 @@ pub struct AppState {
     pub tx: broadcast::Sender<ArchivedMessageEvent>,
     pub status_tx: broadcast::Sender<crate::db::UserStatusEvent>,
     pub sessions: Arc<Mutex<HashSet<String>>>,
+    pub revoked_sessions: Arc<Mutex<HashSet<String>>>,
     pub rate_limiter: RateLimiter,
     pub seq_counter: Arc<AtomicU64>,
     pub cfg: Option<crate::config::ServerConfig>,
@@ -115,6 +225,7 @@ impl AppState {
             tx,
             status_tx,
             sessions: Arc::new(Mutex::new(HashSet::new())),
+            revoked_sessions: Arc::new(Mutex::new(HashSet::new())),
             rate_limiter: RateLimiter::new(),
             seq_counter: Arc::new(AtomicU64::new(1)),
             cfg: None,
@@ -140,20 +251,20 @@ impl AppState {
         self
     }
 
-    fn generate_session_id(&self) -> String {
+    fn generate_session_nonce(&self) -> String {
         let seq = self.seq_counter.fetch_add(1, Ordering::Relaxed);
-        let mut out = String::with_capacity(64);
-        for i in 0..4u64 {
-            let mut hasher = RandomState::new().build_hasher();
-            hasher.write_u64(seq ^ i);
-            let word = hasher.finish();
-            out.push_str(&format!("{word:016x}"));
-        }
-        out
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(seq);
+        let w1 = hasher.finish();
+        hasher.write_u64(seq.wrapping_add(1));
+        let w2 = hasher.finish();
+        format!("{w1:016x}{w2:016x}")
     }
 
     fn create_session(&self) -> String {
-        let sid = self.generate_session_id();
+        let expires = chrono::Utc::now().timestamp() + SESSION_TTL_SECS;
+        let nonce = self.generate_session_nonce();
+        let sid = sign_session_cookie(&self.auth_token, expires, &nonce);
         if let Ok(mut s) = self.sessions.lock() {
             s.insert(sid.clone());
         }
@@ -161,21 +272,41 @@ impl AppState {
     }
 
     fn has_session(&self, sid: &str) -> bool {
-        let Ok(s) = self.sessions.lock() else {
-            return false;
-        };
-        s.iter().any(|existing| bool::from(existing.as_bytes().ct_eq(sid.as_bytes())))
+        if let Ok(revoked) = self.revoked_sessions.lock() {
+            if revoked
+                .iter()
+                .any(|r| bool::from(r.as_bytes().ct_eq(sid.as_bytes())))
+            {
+                return false;
+            }
+        }
+        if let Ok(s) = self.sessions.lock() {
+            if s.iter()
+                .any(|existing| bool::from(existing.as_bytes().ct_eq(sid.as_bytes())))
+            {
+                return true;
+            }
+        }
+        verify_session_cookie(&self.auth_token, sid, chrono::Utc::now().timestamp())
     }
 
     fn remove_session(&self, sid: &str) {
         if let Ok(mut s) = self.sessions.lock() {
             s.remove(sid);
         }
+        if let Ok(mut revoked) = self.revoked_sessions.lock() {
+            if revoked.len() > 4096 {
+                revoked.clear();
+            }
+            revoked.insert(sid.to_string());
+        }
     }
 }
 
 #[derive(Debug, Deserialize)]
 pub struct SyncQuery {
+    /// Omit for the original desktop feed. Zero selects unassigned records only.
+    pub owner_user_id: Option<i64>,
     #[serde(default)]
     pub since: i64,
     #[serde(default = "default_limit")]
@@ -188,6 +319,7 @@ fn default_limit() -> i64 {
 
 #[derive(Debug, Deserialize)]
 pub struct LoginRequest {
+    #[serde(alias = "password")]
     pub token: String,
 }
 
@@ -219,7 +351,7 @@ fn default_true() -> bool {
 
 #[derive(Debug, serde::Serialize, Deserialize)]
 pub struct BackupPayload {
-    pub events: Vec<ArchivedMessageEvent>,
+    pub events: Vec<crate::db::BackupEvent>,
     #[serde(default)]
     pub excluded_chats: Vec<i64>,
     #[serde(default)]
@@ -335,6 +467,9 @@ async fn security_middleware(
     }
 
     let mut resp = next.run(req).await;
+    if path == "/api/v1/sync" || path.starts_with("/api/v1/media/") || path.starts_with("/api/v1/backup") {
+        resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    }
     if is_login
         && resp.status() == StatusCode::UNAUTHORIZED
         && state.rate_limiter.record_failure(&ip)
@@ -438,9 +573,18 @@ fn is_authorized(headers: &HeaderMap, state: &AppState) -> bool {
 async fn login_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<LoginRequest>,
+    body: axum::body::Bytes,
 ) -> Result<Response, StatusCode> {
-    if !bool::from(body.token.as_bytes().ct_eq(state.auth_token.as_bytes())) {
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_form = ct.starts_with("application/x-www-form-urlencoded");
+    let Some(token) = parse_login_token(&headers, &body) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    if !bool::from(token.trim().as_bytes().ct_eq(state.auth_token.as_bytes())) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let ip = extract_client_ip(&headers);
@@ -453,9 +597,13 @@ async fn login_handler(
         .unwrap_or(false);
     let secure_attr = if is_https { "; Secure" } else { "" };
     let cookie = format!(
-        "nexogram_session={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000{secure_attr}"
+        "nexogram_session={sid}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SECS}{secure_attr}"
     );
-    let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
+    let mut resp = if is_form {
+        axum::response::Redirect::to("/").into_response()
+    } else {
+        Json(serde_json::json!({ "ok": true })).into_response()
+    };
     if let Ok(val) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, val);
     }
@@ -472,7 +620,7 @@ async fn logout_handler(
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
     resp.headers_mut().insert(
         header::SET_COOKIE,
-        HeaderValue::from_static("nexogram_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),
+        HeaderValue::from_static("nexogram_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
     );
     resp
 }
@@ -676,29 +824,35 @@ async fn chat_avatar_handler(
     Ok(resp)
 }
 
+#[derive(Deserialize)]
+struct MediaScope {
+    owner_user_id: Option<i64>,
+}
+
 async fn media_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(scope): Query<MediaScope>,
     Path((chat_id, message_id)): Path<(i64, i32)>,
 ) -> Result<Response, StatusCode> {
     if !is_authorized(&headers, &state) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let Some((mime, bytes)) = state
-        .db
-        .get_message_media(chat_id, message_id)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    else {
+    let media = match scope.owner_user_id {
+        Some(id) if id > 0 => state.db.archived_media(id, chat_id, message_id).await,
+        Some(_) => return Err(StatusCode::BAD_REQUEST),
+        None => state.db.get_message_media(chat_id, message_id).await,
+    };
+    let Some((mime, bytes)) = media.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)? else {
         return Err(StatusCode::NOT_FOUND);
     };
     let mut resp = Response::new(Body::from(bytes));
     let ct = HeaderValue::from_str(&mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     resp.headers_mut().insert(header::CONTENT_TYPE, ct);
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=86400"),
-    );
+    if let Some(owner) = scope.owner_user_id {
+        let header = HeaderValue::from_str(&owner.to_string()).map_err(|_| StatusCode::BAD_REQUEST)?;
+        resp.headers_mut().insert("x-nexogram-owner", header);
+    }
     Ok(resp)
 }
 
@@ -1244,27 +1398,38 @@ async fn delete_fake_notification_handler(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
+#[derive(serde::Serialize)]
+struct SyncPage {
+    #[serde(flatten)]
+    page: SyncResponse,
+    // The client must see its scope echoed before merging messages into a chat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_user_id: Option<i64>,
+}
+
 async fn sync_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<SyncQuery>,
-) -> Result<Json<SyncResponse>, StatusCode> {
+) -> Result<Json<SyncPage>, StatusCode> {
     if !is_authorized(&headers, &state) {
         return Err(StatusCode::UNAUTHORIZED);
     }
 
+    if query.since < 0 || query.owner_user_id.is_some_and(|id| id < 0) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let limit = query.limit.clamp(1, 500);
     let (events, has_more) = state
         .db
-        .fetch_since(query.since, limit)
+        .sync_page(query.since, limit, query.owner_user_id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let next_seq = events.last().map(|e| e.seq).unwrap_or(query.since);
-    Ok(Json(SyncResponse {
-        events,
-        next_seq,
-        has_more,
+    Ok(Json(SyncPage {
+        page: SyncResponse { events, next_seq, has_more },
+        owner_user_id: query.owner_user_id,
     }))
 }
 
@@ -1875,7 +2040,7 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
 </head>
 <body>
 <div id="loginView" class="login-wrap">
-  <form id="loginForm" class="login-card">
+  <form id="loginForm" class="login-card" action="/api/v1/auth/login" method="post" autocomplete="on">
     <svg class="login-logo" viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg">
       <rect width="256" height="256" rx="58" fill="#14171F"/>
       <path d="M82 178 L108 123 L130 153 L156 95" fill="none" stroke="#0A95FF" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
@@ -1883,8 +2048,9 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       <path d="M82 178 L108 123" fill="none" stroke="#0A95FF" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
     </svg>
     <h1>Nexogram 24/7 Cloud</h1>
-    <p>Введите <code>SYNC_AUTH_TOKEN</code> для входа. Сессия хранится в защищённой <code>HttpOnly</code> cookie.</p>
-    <input id="tokInput" class="input" type="password" placeholder="SYNC_AUTH_TOKEN" autocomplete="current-password" required>
+    <p>Введите <code>SYNC_AUTH_TOKEN</code> один раз — сессия сохраняется на год (включая редеплои) и поддерживается Google Паролями.</p>
+    <input id="userInput" class="input" name="username" type="text" value="nexogram" autocomplete="username" readonly aria-label="Логин для сохранения пароля" style="color:var(--muted)">
+    <input id="tokInput" class="input" name="password" type="password" placeholder="SYNC_AUTH_TOKEN" autocomplete="current-password" required>
     <button class="btn" type="submit">Войти в панель</button>
     <div id="loginErr" class="err hidden"></div>
   </form>
@@ -2157,6 +2323,15 @@ async function doLogin(e) {
     errEl.textContent = r.status === 429 ? 'Слишком много попыток. Подождите 15 минут.' : 'Неверный токен';
     errEl.classList.remove('hidden');
     return;
+  }
+  if (window.PasswordCredential && navigator.credentials && navigator.credentials.store) {
+    try {
+      await navigator.credentials.store(new PasswordCredential({
+        id: (document.getElementById('userInput')?.value || 'nexogram'),
+        password: token,
+        name: 'Nexogram Cloud'
+      }));
+    } catch {}
   }
   document.getElementById('tokInput').value = '';
   const hr = await fetch('/api/v1/status', { credentials: 'same-origin' });
@@ -3292,10 +3467,10 @@ mod tests {
     #[tokio::test]
     async fn sync_requires_bearer_token_and_returns_events() {
         let db = SyncDb::connect("sqlite::memory:").await.unwrap();
-        db.cache_message(100, 1, 200, "hello world", None, Utc::now())
+        db.cache_message(crate::db::ArchivePeer::user(10, 100), 1, 200, "hello world", None, Utc::now())
             .await
             .unwrap();
-        db.record_delete(Some(100), 1, None).await.unwrap();
+        db.record_delete(10, None, 1).await.unwrap();
 
         let (tx, _) = broadcast::channel(16);
         let (status_tx, _) = broadcast::channel(16);
@@ -3333,6 +3508,91 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(auth_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn mobile_sync_wire_contract_includes_edits_deletes_media_and_empty_pages() {
+        // The Android SQLite tests consume this exact fixture, including the last empty page.
+        let expected: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../tests/fixtures/mobile-sync.json"
+        )).unwrap();
+        let db = SyncDb::connect("sqlite::memory:").await.unwrap();
+        let peer = crate::db::ArchivePeer::channel(7_000_000_007, 4_200_000_001);
+        let media = gram_protocol::VaultMediaRef {
+            vault_chat_id: -1009, vault_message_id: 8,
+            media_kind: "voice".into(), file_name: Some("audio.ogg".into()),
+        };
+        let sent = chrono::DateTime::from_timestamp(1_767_225_600, 0).unwrap();
+        db.cache_message(peer, 41, 9_007_199_254_740_993, "До правки", Some(&media), sent).await.unwrap();
+        db.record_edit(peer, 41, "После правки").await.unwrap().unwrap();
+        db.record_delete(peer.owner, Some(peer.chat), 41).await.unwrap().unwrap();
+        let app = build_router(AppState::new(
+            db, "mobile-fixture".into(), Arc::new(AtomicBool::new(false)),
+            broadcast::channel(16).0, broadcast::channel(16).0,
+        ));
+        let endpoints = [(peer.owner, 0), (peer.owner, 1), (peer.owner, 2), (0, 0)];
+        assert_eq!(expected.len(), endpoints.len());
+        for ((owner, since), fixture) in endpoints.into_iter().zip(expected) {
+            let uri = format!("/api/v1/sync?owner_user_id={owner}&since={since}&limit=1");
+            let request = Request::builder().uri(uri)
+                .header("Authorization", "Bearer mobile-fixture").body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
+            let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+            let mut actual: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            if !actual["events"].as_array().unwrap().is_empty() {
+                // Only observation time depends on the wall clock.
+                let observed = &mut actual["events"][0]["observed_at"];
+                chrono::DateTime::parse_from_rfc3339(observed.as_str().unwrap()).unwrap();
+                *observed = fixture["events"][0]["observed_at"].clone();
+            }
+            assert_eq!(actual, fixture);
+        }
+    }
+
+    #[tokio::test]
+    async fn mobile_sync_filters_before_pagination_and_echoes_the_scope() {
+        let db = SyncDb::connect("sqlite::memory:").await.unwrap();
+        for (owner, id) in [(12, 1), (23, 1), (12, 3)] {
+            let peer = crate::db::ArchivePeer::channel(owner, 100);
+            db.cache_message(peer, id, 42, "hello", None, Utc::now()).await.unwrap();
+            db.save_watched_media(peer, id, "image/jpeg", &[owner as u8]).await.unwrap();
+            db.record_delete(owner, Some(100), id).await.unwrap().unwrap();
+        }
+        let app = build_router(AppState::new(
+            db, "test-archive".into(), Arc::new(AtomicBool::new(false)),
+            broadcast::channel(16).0, broadcast::channel(16).0,
+        ));
+        let request = |path: &str| Request::builder().uri(path)
+            .header("Authorization", "Bearer test-archive").body(Body::empty()).unwrap();
+        for (cursor, next, more, size) in [(0, 1, true, 1), (1, 3, false, 1), (3, 3, false, 0)] {
+            let path = format!("/api/v1/sync?owner_user_id=12&since={cursor}&limit=1");
+            let response = app.clone().oneshot(request(&path)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["owner_user_id"], 12);
+            assert_eq!(json["next_seq"], next);
+            assert_eq!(json["has_more"], more);
+            assert_eq!(json["events"].as_array().unwrap().len(), size);
+            if size > 0 { assert_eq!(json["events"][0]["chat_id"], -100); }
+        }
+        let r = app.clone().oneshot(request("/api/v1/sync?owner_user_id=-1")).await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let r = app.clone().oneshot(request("/api/v1/media/-100/3?owner_user_id=23")).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let r = app.clone().oneshot(request("/api/v1/media/-100/1?owner_user_id=23")).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()["x-nexogram-owner"], "23");
+        assert_eq!(r.headers()[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(axum::body::to_bytes(r.into_body(), 10).await.unwrap().as_ref(), &[23]);
+        let r = app.oneshot(request("/api/v1/sync?since=0")).await.unwrap();
+        let body = axum::body::to_bytes(r.into_body(), 8192).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json.get("owner_user_id").is_none());
+        assert_eq!(json["events"][0]["chat_id"], 100);
+        assert_eq!(json["events"].as_array().unwrap().len(), 3);
     }
 
     #[tokio::test]
@@ -3639,10 +3899,10 @@ mod tests {
     #[tokio::test]
     async fn security_cookie_login_health_redaction_and_rate_limit() {
         let db = SyncDb::connect("sqlite::memory:").await.unwrap();
-        db.cache_message(100, 1, 200, "secret msg", None, Utc::now())
+        db.cache_message(crate::db::ArchivePeer::user(10, 100), 1, 200, "secret msg", None, Utc::now())
             .await
             .unwrap();
-        db.record_delete(Some(100), 1, None).await.unwrap();
+        db.record_delete(10, None, 1).await.unwrap();
 
         let (tx, _) = broadcast::channel(16);
         let (status_tx, _) = broadcast::channel(16);
@@ -3764,10 +4024,10 @@ mod tests {
         db.upsert_chat_metadata(42, "Test Chat", "test_chat", None)
             .await
             .unwrap();
-        db.cache_message(42, 1, 7, "bye", None, Utc::now())
+        db.cache_message(crate::db::ArchivePeer::user(10, 42), 1, 7, "bye", None, Utc::now())
             .await
             .unwrap();
-        db.record_delete(Some(42), 1, None).await.unwrap();
+        db.record_delete(10, None, 1).await.unwrap();
 
         let (tx, _) = broadcast::channel(16);
         let (status_tx, _) = broadcast::channel(16);
@@ -4562,5 +4822,90 @@ mod api_helper_tests {
                 let _ = tokio::fs::remove_file(&path).await;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn persistent_signed_session_survives_server_restart_and_supports_password_manager() {
+        let state1 = auth_state("super-secret-token").await;
+        let app1 = build_router(state1.clone());
+
+        // Login via JSON (returns persistent HttpOnly SameSite=Lax Secure cookie)
+        let login_resp = app1
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-forwarded-proto", "https")
+                    .body(Body::from(r#"{"token":"super-secret-token"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), StatusCode::OK);
+        let set_cookie = login_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("HttpOnly"), "cookie: {set_cookie}");
+        assert!(set_cookie.contains("SameSite=Lax"), "cookie: {set_cookie}");
+        assert!(set_cookie.contains("Max-Age=31536000"), "cookie: {set_cookie}");
+        assert!(set_cookie.contains("Secure"), "cookie: {set_cookie}");
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        // Simulate a fresh Render redeploy (new AppState with empty in-memory session set)
+        let state2 = auth_state("super-secret-token").await;
+        assert!(state2.sessions.lock().unwrap().is_empty());
+        let authorized_headers = header_map(&[("cookie", &cookie_pair)]);
+        assert!(
+            is_authorized(&authorized_headers, &state2),
+            "signed session cookie must remain valid after server restart"
+        );
+
+        // Tampered signature, expired timestamp, or rotated auth token must be rejected
+        let tampered = format!("{cookie_pair}0");
+        assert!(!is_authorized(&header_map(&[("cookie", &tampered)]), &state2));
+
+        let expired = sign_session_cookie("super-secret-token", chrono::Utc::now().timestamp() - 10, "abcdef12");
+        assert!(!is_authorized(
+            &header_map(&[("cookie", &format!("nexogram_session={expired}"))]),
+            &state2
+        ));
+
+        let rotated = auth_state("different-token").await;
+        assert!(!is_authorized(&authorized_headers, &rotated));
+
+        // Explicit logout revokes only that specific cookie
+        let other_cookie = state2.create_session();
+        state2.remove_session(cookie_pair.strip_prefix("nexogram_session=").unwrap());
+        assert!(!is_authorized(&authorized_headers, &state2));
+        assert!(is_authorized(
+            &header_map(&[("cookie", &format!("nexogram_session={other_cookie}"))]),
+            &state2
+        ));
+
+        // Form-urlencoded login (password field) works natively and redirects to /
+        let form_resp = app1
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from("username=nexogram&password=super-secret-token"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(form_resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(form_resp.headers().get(header::LOCATION).unwrap(), "/");
+
+        // Dashboard HTML exposes standard Google Password Manager attributes
+        assert!(DASHBOARD_HTML.contains(r#"action="/api/v1/auth/login" method="post" autocomplete="on""#));
+        assert!(DASHBOARD_HTML.contains(r#"autocomplete="username""#));
+        assert!(DASHBOARD_HTML.contains(r#"autocomplete="current-password""#));
     }
 }

@@ -1,0 +1,57 @@
+[
+  {
+    "owner_user_id": 7000000007,
+    "events": [
+      {
+        "seq": 1,
+        "chat_id": -4200000001,
+        "message_id": 41,
+        "sender_id": 9007199254740993,
+        "kind": "edited",
+        "text": "До правки",
+        "new_text": "После правки",
+        "vault_media": null,
+        "message_date": "2026-01-01T00:00:00Z",
+        "observed_at": "2026-01-01T00:01:00Z"
+      }
+    ],
+    "next_seq": 1,
+    "has_more": true
+  },
+  {
+    "owner_user_id": 7000000007,
+    "events": [
+      {
+        "seq": 2,
+        "chat_id": -4200000001,
+        "message_id": 41,
+        "sender_id": 9007199254740993,
+        "kind": "deleted",
+        "text": "После правки",
+        "new_text": null,
+        "vault_media": {
+          "vault_chat_id": -1009,
+          "vault_message_id": 8,
+          "media_kind": "voice",
+          "file_name": "audio.ogg"
+        },
+        "message_date": "2026-01-01T00:00:00Z",
+        "observed_at": "2026-01-01T00:02:00.123456Z"
+      }
+    ],
+    "next_seq": 2,
+    "has_more": false
+  },
+  {
+    "owner_user_id": 7000000007,
+    "events": [],
+    "next_seq": 2,
+    "has_more": false
+  },
+  {
+    "owner_user_id": 0,
+    "events": [],
+    "next_seq": 0,
+    "has_more": false
+  }
+]
