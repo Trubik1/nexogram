@@ -1680,10 +1680,13 @@ impl SyncDb {
             .await?;
             inserted += 1;
         }
-        tx.commit().await?;
         for &cid in excluded_chats {
-            self.set_chat_excluded(cid, true).await?;
+            let _q = self.sql(
+                "INSERT INTO excluded_chats (chat_id) VALUES (?1) ON CONFLICT(chat_id) DO NOTHING",
+            );
+            sqlx::query(&_q).bind(cid).execute(&mut *tx).await?;
         }
+        tx.commit().await?;
         Ok(inserted)
     }
 

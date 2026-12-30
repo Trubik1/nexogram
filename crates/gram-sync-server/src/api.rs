@@ -1068,16 +1068,25 @@ async fn restore_backup_handler(
     if !is_authorized(&headers, &state) || !has_backup_confirmation(&headers, &state) {
         return Err(StatusCode::UNAUTHORIZED);
     }
+    // Pre-validate every media item's base64 before committing events so malformed backups fail cleanly with 400.
+    {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        for item in &payload.media {
+            if STANDARD.decode(&item.data_base64).is_err() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+        }
+    }
     let restored = state
         .db
         .restore_backup(&payload.events, &payload.excluded_chats)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
     let restored_media = state
         .db
         .restore_backup_media(&payload.media)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
     Ok(Json(serde_json::json!({ "ok": true, "restored": restored, "restored_media": restored_media })))
 }
 
