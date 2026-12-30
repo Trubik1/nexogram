@@ -3424,6 +3424,25 @@ struct AppUploadQuery {
     finish: bool,
 }
 
+/// Only the first chunk may start a new file. A lost temporary file must never
+/// result in publishing a sparse update with a zero-filled prefix.
+async fn write_app_chunk(path: &std::path::Path, offset: u64, body: &[u8]) -> std::io::Result<u64> {
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(offset == 0)
+        .truncate(offset == 0)
+        .open(path)
+        .await?;
+    if offset > file.metadata().await?.len() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    file.seek(std::io::SeekFrom::Start(offset)).await?;
+    file.write_all(body).await?;
+    file.flush().await?;
+    Ok(file.metadata().await?.len())
+}
+
 async fn app_upload_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3438,39 +3457,14 @@ async fn app_upload_handler(
     }
     let path = std::env::temp_dir().join("nexogram-latest.apk");
     if let Some(offset) = query.offset {
-        use tokio::io::{AsyncSeekExt, AsyncWriteExt};
         let part_path = std::env::temp_dir().join("nexogram-latest.apk.part");
-        let open_res = if offset == 0 {
-            tokio::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&part_path)
-                .await
-        } else {
-            tokio::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .open(&part_path)
-                .await
-        };
-        let mut file = match open_res {
-            Ok(f) => f,
+        let size = match write_app_chunk(&part_path, offset, &body).await {
+            Ok(size) => size,
+            Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput) => {
+                return (StatusCode::CONFLICT, "missing prefix, resume from an existing offset").into_response();
+            }
             Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
         };
-        if let Err(err) = file.seek(std::io::SeekFrom::Start(offset)).await {
-            return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
-        }
-        if !body.is_empty() {
-            if let Err(err) = file.write_all(&body).await {
-                return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
-            }
-        }
-        if let Err(err) = file.flush().await {
-            return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
-        }
-        drop(file);
-        let size = tokio::fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0);
         if query.finish {
             if size == 0 {
                 return (StatusCode::BAD_REQUEST, "empty apk").into_response();
@@ -4939,6 +4933,24 @@ mod api_helper_tests {
         assert_eq!(parse_byte_range("bytes=0-0", 0), Some(Err(())));
         assert_eq!(parse_byte_range("items=0-5", 100), None);
         assert_eq!(parse_byte_range("bytes=0-1, 5-6", 100), None);
+    }
+
+    #[tokio::test]
+    async fn resumed_update_preserves_prefix_and_rejects_missing_chunks() {
+        let path = std::env::temp_dir().join(format!(
+            "nexo-upload-test-{}-{}.part", std::process::id(), chrono::Utc::now().timestamp_micros()
+        ));
+        assert_eq!(write_app_chunk(&path, 4, b"tail").await.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert!(!path.exists());
+        assert_eq!(write_app_chunk(&path, 0, b"part").await.unwrap(), 4);
+        assert_eq!(write_app_chunk(&path, 8, b"gap").await.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(write_app_chunk(&path, 4, b"two").await.unwrap(), 7);
+        assert_eq!(write_app_chunk(&path, 4, b"two").await.unwrap(), 7);
+        assert_eq!(write_app_chunk(&path, 7, b"").await.unwrap(), 7);
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"parttwo");
+        assert_eq!(write_app_chunk(&path, 0, b"new").await.unwrap(), 3);
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"new");
+        tokio::fs::remove_file(path).await.unwrap();
     }
 
     #[tokio::test]
