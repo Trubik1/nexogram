@@ -3560,7 +3560,7 @@ async fn app_download_handler(
     }
     if let Ok(Some(raw)) = state.db.get_kv("app_latest_release").await {
         if let Ok(info) = serde_json::from_str::<AppReleaseInfo>(&raw) {
-            if !info.download_url.is_empty() && info.download_url != "/api/v1/app/download" {
+            if !info.download_url.is_empty() && !info.download_url.ends_with("/api/v1/app/download") {
                 if let Ok(val) = HeaderValue::from_str(&info.download_url) {
                     let mut resp_headers = HeaderMap::new();
                     resp_headers.insert(header::LOCATION, val);
@@ -3570,7 +3570,7 @@ async fn app_download_handler(
         }
     }
     if let Some(fallback) = resolve_fallback_app_release().await {
-        if !fallback.download_url.is_empty() && fallback.download_url != "/api/v1/app/download" {
+        if !fallback.download_url.is_empty() && !fallback.download_url.ends_with("/api/v1/app/download") {
             if let Ok(val) = HeaderValue::from_str(&fallback.download_url) {
                 let mut resp_headers = HeaderMap::new();
                 resp_headers.insert(header::LOCATION, val);
