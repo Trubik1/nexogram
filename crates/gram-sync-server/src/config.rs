@@ -22,7 +22,8 @@ impl ServerConfig {
             env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite://gram_sync.db?mode=rwc".to_string());
         let sync_auth_token = env::var("SYNC_AUTH_TOKEN")
             .ok()
-            .filter(|v| !v.trim().is_empty())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
             .context("SYNC_AUTH_TOKEN must be set and non-empty")?;
 
         let tg_api_id = env::var("TG_API_ID")

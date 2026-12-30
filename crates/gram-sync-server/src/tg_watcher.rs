@@ -68,14 +68,27 @@ pub async fn start_web_login(
     let login_id = format!("wl_{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
     let session_path = format!("{}.{}.tmp.session", cfg.tg_session_path, login_id);
     let session = Session::load_file_or_create(&session_path)?;
-    let client = Client::connect(Config {
+    let client = match Client::connect(Config {
         session,
         api_id,
         api_hash,
         params: InitParams::default(),
     })
-    .await?;
-    let token = client.request_login_code(&phone).await?;
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&session_path);
+            return Err(e.into());
+        }
+    };
+    let token = match client.request_login_code(&phone).await {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = std::fs::remove_file(&session_path);
+            return Err(e.into());
+        }
+    };
     logins.lock().await.insert(
         login_id.clone(),
         PendingWebLogin {
@@ -125,12 +138,17 @@ pub async fn verify_web_login(
         }
         PendingWebAuthStep::Password(pw_token) => {
             let pw = password.unwrap_or_default();
-            entry.client.check_password(pw_token, pw).await?;
+            if let Err(e) = entry.client.check_password(pw_token.clone(), pw).await {
+                entry.step = PendingWebAuthStep::Password(pw_token);
+                logins.lock().await.insert(login_id.to_string(), entry);
+                return Err(e.into());
+            }
             true
         }
     };
 
     if !signed_in {
+        let _ = std::fs::remove_file(&entry.session_path);
         anyhow::bail!("Sign in incomplete");
     }
 
@@ -144,7 +162,7 @@ pub async fn verify_web_login(
     let id = db
         .upsert_account(me.id(), &entry.phone, &username, &full_name, &session_b64)
         .await?;
-    reload_notify.notify_waiters();
+    reload_notify.notify_one();
 
     Ok(serde_json::json!({
         "status": "ok",
@@ -166,26 +184,45 @@ pub async fn import_session_b64(
     let bytes = B64.decode(session_b64.trim()).context("Invalid base64 session")?;
     let tmp_path = format!("{}.imp_{}.session", cfg.tg_session_path, chrono::Utc::now().timestamp_millis());
     std::fs::write(&tmp_path, &bytes)?;
-    let session = Session::load_file_or_create(&tmp_path)?;
-    let client = Client::connect(Config {
+    let session = match Session::load_file_or_create(&tmp_path) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+    };
+    let client = match Client::connect(Config {
         session,
         api_id,
         api_hash,
         params: InitParams::default(),
     })
-    .await?;
-    if !client.is_authorized().await? {
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+    };
+    if !client.is_authorized().await.unwrap_or(false) {
         let _ = std::fs::remove_file(&tmp_path);
         anyhow::bail!("Session is not authorized");
     }
-    let me = client.get_me().await?;
+    let me = match client.get_me().await {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+    };
     let _ = std::fs::remove_file(&tmp_path);
     let username = me.username().unwrap_or("").to_string();
     let full_name = me.full_name();
     let id = db
         .upsert_account(me.id(), "", &username, &full_name, session_b64.trim())
         .await?;
-    reload_notify.notify_waiters();
+    reload_notify.notify_one();
     Ok(serde_json::json!({
         "status": "ok",
         "account_id": id,
@@ -373,9 +410,22 @@ async fn maybe_cache_media_bytes(
                 ("photo", fnm, owned_mime)
             } else if mime == "audio/ogg" || mime == "audio/opus" || mime.starts_with("audio/") {
                 let kind = if mime == "audio/ogg" || mime == "audio/opus" { "voice" } else { "audio" };
-                (kind, fnm, if mime == "audio/ogg" { "audio/ogg" } else { "audio/mpeg" })
+                let owned_mime = match mime {
+                    "audio/ogg" => "audio/ogg",
+                    "audio/opus" => "audio/opus",
+                    "audio/wav" | "audio/x-wav" => "audio/wav",
+                    "audio/flac" => "audio/flac",
+                    "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "audio/mp4",
+                    _ => "audio/mpeg",
+                };
+                (kind, fnm, owned_mime)
             } else if mime == "video/mp4" || mime.starts_with("video/") {
-                ("video", fnm, "video/mp4")
+                let owned_mime = match mime {
+                    "video/webm" => "video/webm",
+                    "video/quicktime" => "video/quicktime",
+                    _ => "video/mp4",
+                };
+                ("video", fnm, owned_mime)
             } else {
                 return None;
             }
@@ -428,7 +478,7 @@ async fn maybe_archive_media(
 
     let is_dm = matches!(msg.chat(), Chat::User(_));
     if !archive_all && !is_dm {
-        // Also archive group/channel media up to vault so deleted media is preserved
+        return None;
     }
 
     // Avoid re-archiving messages from the vault channel itself
@@ -572,6 +622,14 @@ async fn run_watcher_for_account(
         };
 
         if !client.is_authorized().await.unwrap_or(false) {
+            if let Ok(mut m) = connected_map.lock() {
+                m.remove(&account_id);
+                tg_connected.store(!m.is_empty(), Ordering::Relaxed);
+                let combined = m.values().cloned().collect::<Vec<_>>().join(" | ");
+                if let Ok(mut guard) = tg_account.lock() {
+                    *guard = combined;
+                }
+            }
             warn!(account_id, "Telegram account session is not authorized");
             return Ok(());
         }
@@ -608,9 +666,18 @@ async fn run_watcher_for_account(
             "Connected to Telegram MTProto; watching for edits and deletions 24/7"
         );
 
+        struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    h.abort();
+                }
+            }
+        }
+
         let meta_client = client.clone();
         let meta_db = db.clone();
-        tokio::spawn(async move {
+        let _meta_guard = AbortOnDrop(Some(tokio::spawn(async move {
             let mut dialogs = meta_client.iter_dialogs();
             let mut count = 0usize;
             while let Ok(Some(dialog)) = dialogs.next().await {
@@ -635,11 +702,11 @@ async fn run_watcher_for_account(
                     break;
                 }
             }
-        });
+        })));
 
         let sched_client = client.clone();
         let sched_db = db.clone();
-        let sched_handle = tokio::spawn(async move {
+        let _sched_guard = AbortOnDrop(Some(tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
             let mut always_tick = 0u64;
             loop {
@@ -669,6 +736,7 @@ async fn run_watcher_for_account(
                 if let Ok(due) = sched_db.claim_due_online_tasks(now_unix).await {
                     for task in due {
                         let c = sched_client.clone();
+                        let task_db = sched_db.clone();
                         tokio::spawn(async move {
                             let total_sec = task.duration_sec.max(3) as u64;
                             info!(task_id = task.id, duration_sec = total_sec, label = %task.label, "Executing scheduled online pulse");
@@ -681,14 +749,24 @@ async fn run_watcher_for_account(
                                 tokio::time::sleep(std::time::Duration::from_secs(step)).await;
                                 elapsed += step;
                             }
-                            if let Err(err) = c.invoke(&grammers_tl_types::functions::account::UpdateStatus { offline: true }).await {
-                                warn!(?err, task_id = task.id, "UpdateStatus(offline=true) failed");
+                            let stay_online = task_db
+                                .get_kv("always_online")
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some_and(|v| v == "true");
+                            if !stay_online {
+                                if let Err(err) = c.invoke(&grammers_tl_types::functions::account::UpdateStatus { offline: true }).await {
+                                    warn!(?err, task_id = task.id, "UpdateStatus(offline=true) failed");
+                                }
                             }
                         });
                     }
                 }
             }
-        });
+        })));
+
+        let mut last_session_save = std::time::Instant::now();
 
         loop {
             let next_upd = client.next_update().await;
@@ -712,16 +790,19 @@ async fn run_watcher_for_account(
                         )
                         .await;
 
-                        if let Some((media_kind, file_name)) =
-                            maybe_cache_media_bytes(&client, &db, peer, &msg).await
-                        {
-                            if vault_ref.is_none() {
-                                vault_ref = Some(VaultMediaRef {
-                                    vault_chat_id: chat_id,
-                                    vault_message_id: msg.id(),
-                                    media_kind: media_kind.to_string(),
-                                    file_name,
-                                });
+                        let is_vault_msg = vault_chat.as_ref().is_some_and(|v| v.id() == chat_id);
+                        if !is_vault_msg {
+                            if let Some((media_kind, file_name)) =
+                                maybe_cache_media_bytes(&client, &db, peer, &msg).await
+                            {
+                                if vault_ref.is_none() {
+                                    vault_ref = Some(VaultMediaRef {
+                                        vault_chat_id: chat_id,
+                                        vault_message_id: msg.id(),
+                                        media_kind: media_kind.to_string(),
+                                        file_name,
+                                    });
+                                }
                             }
                         }
 
@@ -828,14 +909,27 @@ async fn run_watcher_for_account(
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    sched_handle.abort();
-                    tg_connected.store(false, Ordering::Relaxed);
-                    warn!(?err, "MTProto update loop error; reconnecting in 3s");
+                    if let Ok(mut m) = connected_map.lock() {
+                        m.remove(&account_id);
+                        tg_connected.store(!m.is_empty(), Ordering::Relaxed);
+                        let combined = m.values().cloned().collect::<Vec<_>>().join(" | ");
+                        if let Ok(mut guard) = tg_account.lock() {
+                            *guard = combined;
+                        }
+                    }
+                    warn!(?err, account_id, "MTProto update loop error; reconnecting in 3s");
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                     break;
                 }
             }
-            let _ = client.session().save_to_file(&session_path);
+            if last_session_save.elapsed() >= std::time::Duration::from_secs(60) {
+                last_session_save = std::time::Instant::now();
+                let c_clone = client.clone();
+                let sp = session_path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = c_clone.session().save_to_file(&sp);
+                }).await;
+            }
         }
     }
 }
@@ -861,7 +955,7 @@ async fn handle_auto_reply_rules(
             if db.has_outgoing_message_in_chat(chat_id, owner_id).await.unwrap_or(true) {
                 continue;
             }
-        } else if rule.target_chat_id != 0 && rule.target_chat_id != chat_id {
+        } else if rule.target_chat_id != 0 && rule.target_chat_id.abs() != chat_id.abs() {
             continue;
         }
 
@@ -909,7 +1003,7 @@ async fn handle_auto_reply_rules(
         if let Err(err) = client.send_message(&chat, rule.reply_text.clone()).await {
             warn!(?err, rule_id = rule.id, chat_id, "Auto-reply send_message failed");
             let _ = db
-                .release_auto_reply_claim(rule.id, rule.one_shot, rule.last_triggered_at)
+                .release_auto_reply_claim(rule.id, rule.one_shot, rule.last_triggered_at, now)
                 .await;
             continue;
         }

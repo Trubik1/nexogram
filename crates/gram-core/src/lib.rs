@@ -452,6 +452,8 @@ pub unsafe extern "C" fn gram_core_delete_scheduled_online_json(
     }
 }
 
+/// # Safety
+/// `client` must be a valid pointer returned by `gram_core_client_new` (or null), and `label` must be a valid null-terminated UTF-8 string (or null).
 #[no_mangle]
 pub unsafe extern "C" fn gram_core_track_user_json(
     client: *const GramSyncClient,
@@ -473,6 +475,8 @@ pub unsafe extern "C" fn gram_core_track_user_json(
     }
 }
 
+/// # Safety
+/// `client` must be a valid pointer returned by `gram_core_client_new` (or null).
 #[no_mangle]
 pub unsafe extern "C" fn gram_core_untrack_user_json(
     client: *const GramSyncClient,
@@ -488,6 +492,8 @@ pub unsafe extern "C" fn gram_core_untrack_user_json(
     }
 }
 
+/// # Safety
+/// `client` must be a valid pointer returned by `gram_core_client_new` (or null).
 #[no_mangle]
 pub unsafe extern "C" fn gram_core_list_online_tracker_json(
     client: *const GramSyncClient,
@@ -504,6 +510,8 @@ pub unsafe extern "C" fn gram_core_list_online_tracker_json(
     }
 }
 
+/// # Safety
+/// `client` must be a valid pointer returned by `gram_core_client_new` (or null).
 #[no_mangle]
 pub unsafe extern "C" fn gram_core_list_excluded_chats_json(
     client: *const GramSyncClient,
@@ -518,6 +526,8 @@ pub unsafe extern "C" fn gram_core_list_excluded_chats_json(
     }
 }
 
+/// # Safety
+/// `client` must be a valid pointer returned by `gram_core_client_new` (or null).
 #[no_mangle]
 pub unsafe extern "C" fn gram_core_exclude_chat_json(
     client: *const GramSyncClient,
@@ -534,6 +544,8 @@ pub unsafe extern "C" fn gram_core_exclude_chat_json(
     }
 }
 
+/// # Safety
+/// `client` must be a valid pointer returned by `gram_core_client_new` (or null).
 #[no_mangle]
 pub unsafe extern "C" fn gram_core_unexclude_chat_json(
     client: *const GramSyncClient,
@@ -574,6 +586,8 @@ pub unsafe extern "C" fn gram_core_ai_chat_json(request_json: *const c_char) -> 
     }
 }
 
+/// # Safety
+/// `client` must be a valid pointer returned by `gram_core_client_new` (or null).
 #[no_mangle]
 pub unsafe extern "C" fn gram_core_get_always_online_json(
     client: *const GramSyncClient,
@@ -593,6 +607,8 @@ pub unsafe extern "C" fn gram_core_get_always_online_json(
     }
 }
 
+/// # Safety
+/// `client` must be a valid pointer returned by `gram_core_client_new` (or null).
 #[no_mangle]
 pub unsafe extern "C" fn gram_core_set_always_online_json(
     client: *const GramSyncClient,
@@ -613,6 +629,8 @@ pub unsafe extern "C" fn gram_core_set_always_online_json(
     }
 }
 
+/// # Safety
+/// `client` must be a valid pointer returned by `gram_core_client_new` (or null).
 #[no_mangle]
 pub unsafe extern "C" fn gram_core_list_fake_notifications_json(
     client: *const GramSyncClient,
@@ -632,6 +650,8 @@ pub unsafe extern "C" fn gram_core_list_fake_notifications_json(
     }
 }
 
+/// # Safety
+/// `client` must be a valid pointer returned by `gram_core_client_new` (or null), and `payload_json` must be a valid null-terminated UTF-8 string (or null).
 #[no_mangle]
 pub unsafe extern "C" fn gram_core_create_fake_notification_json(
     client: *const GramSyncClient,
@@ -658,6 +678,8 @@ pub unsafe extern "C" fn gram_core_create_fake_notification_json(
     }
 }
 
+/// # Safety
+/// `client` must be a valid pointer returned by `gram_core_client_new` (or null), and `target` must be a valid null-terminated UTF-8 string (or null).
 #[no_mangle]
 pub unsafe extern "C" fn gram_core_ack_fake_notification_json(
     client: *const GramSyncClient,

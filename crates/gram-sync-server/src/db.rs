@@ -95,7 +95,32 @@ impl SyncDb {
         let db = Self { pool, is_postgres };
         db.migrate().await?;
         db.migrate_archive_scope().await?;
+        db.migrate_fake_notify_android().await?;
         Ok(db)
+    }
+
+    async fn migrate_fake_notify_android(&self) -> Result<()> {
+        if self.is_postgres {
+            sqlx::query("ALTER TABLE fake_notifications ADD COLUMN IF NOT EXISTS fired_android BIGINT NOT NULL DEFAULT 0")
+                .execute(&self.pool)
+                .await?;
+            sqlx::query("CREATE TABLE IF NOT EXISTS revoked_sessions (sid_hash TEXT PRIMARY KEY, expires_at BIGINT NOT NULL)")
+                .execute(&self.pool)
+                .await?;
+        } else {
+            let info = sqlx::query("PRAGMA table_info(fake_notifications)")
+                .fetch_all(&self.pool)
+                .await?;
+            if !info.iter().any(|r| r.get::<String, _>("name") == "fired_android") {
+                sqlx::query("ALTER TABLE fake_notifications ADD COLUMN fired_android INTEGER NOT NULL DEFAULT 0")
+                    .execute(&self.pool)
+                    .await?;
+            }
+            sqlx::query("CREATE TABLE IF NOT EXISTS revoked_sessions (sid_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)")
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn migrate(&self) -> Result<()> {
@@ -133,7 +158,14 @@ impl SyncDb {
                     trigger_at_unix BIGINT NOT NULL,
                     fired_desktop BIGINT NOT NULL DEFAULT 0,
                     fired_web BIGINT NOT NULL DEFAULT 0,
+                    fired_android BIGINT NOT NULL DEFAULT 0,
                     created_at BIGINT NOT NULL
+                );
+                "#,
+                r#"
+                CREATE TABLE IF NOT EXISTS revoked_sessions (
+                    sid_hash TEXT PRIMARY KEY,
+                    expires_at BIGINT NOT NULL
                 );
                 "#,
                 r#"
@@ -282,7 +314,19 @@ impl SyncDb {
                 trigger_at_unix INTEGER NOT NULL,
                 fired_desktop INTEGER NOT NULL DEFAULT 0,
                 fired_web INTEGER NOT NULL DEFAULT 0,
+                fired_android INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS revoked_sessions (
+                sid_hash TEXT PRIMARY KEY,
+                expires_at INTEGER NOT NULL
             );
             "#,
         )
@@ -936,18 +980,20 @@ impl SyncDb {
         let mut tasks = Vec::with_capacity(rows.len());
         for r in rows {
             let id: i64 = r.get("id");
-            let _q = self.sql("UPDATE scheduled_online_tasks SET status = 'done' WHERE id = ?1");
-            sqlx::query(&_q)
+            let _q = self.sql("UPDATE scheduled_online_tasks SET status = 'done' WHERE id = ?1 AND status = 'pending'");
+            let res = sqlx::query(&_q)
                 .bind(id)
                 .execute(&self.pool)
                 .await?;
-            tasks.push(ScheduledOnlineTask {
-                id,
-                execute_at_unix: r.get("execute_at_unix"),
-                duration_sec: r.get("duration_sec"),
-                label: r.get("label"),
-                status: "done".to_string(),
-            });
+            if res.rows_affected() == 1 {
+                tasks.push(ScheduledOnlineTask {
+                    id,
+                    execute_at_unix: r.get("execute_at_unix"),
+                    duration_sec: r.get("duration_sec"),
+                    label: r.get("label"),
+                    status: "done".to_string(),
+                });
+            }
         }
         Ok(tasks)
     }
@@ -1157,23 +1203,25 @@ impl SyncDb {
         Ok(res.rows_affected() == 1)
     }
 
-    pub async fn release_auto_reply_claim(&self, id: i64, one_shot: bool, prev_last_triggered_at: i64) -> Result<()> {
+    pub async fn release_auto_reply_claim(&self, id: i64, one_shot: bool, prev_last_triggered_at: i64, claimed_at: i64) -> Result<()> {
         if one_shot {
             let _q = self.sql(
-                "UPDATE auto_reply_rules SET enabled = 1, triggered_count = CASE WHEN triggered_count > 0 THEN triggered_count - 1 ELSE 0 END, last_triggered_at = ?2 WHERE id = ?1",
+                "UPDATE auto_reply_rules SET enabled = 1, triggered_count = CASE WHEN triggered_count > 0 THEN triggered_count - 1 ELSE 0 END, last_triggered_at = ?2 WHERE id = ?1 AND last_triggered_at = ?3",
             );
             sqlx::query(&_q)
             .bind(id)
             .bind(prev_last_triggered_at)
+            .bind(claimed_at)
             .execute(&self.pool)
             .await?;
         } else {
             let _q = self.sql(
-                "UPDATE auto_reply_rules SET triggered_count = CASE WHEN triggered_count > 0 THEN triggered_count - 1 ELSE 0 END, last_triggered_at = ?2 WHERE id = ?1",
+                "UPDATE auto_reply_rules SET triggered_count = CASE WHEN triggered_count > 0 THEN triggered_count - 1 ELSE 0 END, last_triggered_at = ?2 WHERE id = ?1 AND last_triggered_at = ?3",
             );
             sqlx::query(&_q)
             .bind(id)
             .bind(prev_last_triggered_at)
+            .bind(claimed_at)
             .execute(&self.pool)
             .await?;
         }
@@ -1754,7 +1802,7 @@ impl SyncDb {
     pub async fn list_fake_notifications(&self) -> Result<Vec<FakeNotification>> {
         let rows = sqlx::query(
             r#"
-            SELECT id, sender_name, text, avatar_base64, trigger_at_unix, fired_desktop, fired_web, created_at
+            SELECT id, sender_name, text, avatar_base64, trigger_at_unix, fired_desktop, fired_web, fired_android, created_at
             FROM fake_notifications
             ORDER BY trigger_at_unix DESC, id DESC
             LIMIT 100
@@ -1773,6 +1821,7 @@ impl SyncDb {
                 trigger_at_unix: r.get("trigger_at_unix"),
                 fired_desktop: r.get::<i64, _>("fired_desktop") != 0,
                 fired_web: r.get::<i64, _>("fired_web") != 0,
+                fired_android: r.get::<i64, _>("fired_android") != 0,
                 created_at: r.get("created_at"),
             })
             .collect())
@@ -1782,11 +1831,34 @@ impl SyncDb {
         let sql = match target {
             "desktop" => "UPDATE fake_notifications SET fired_desktop = 1 WHERE id = ?1",
             "web" => "UPDATE fake_notifications SET fired_web = 1 WHERE id = ?1",
-            _ => "UPDATE fake_notifications SET fired_desktop = 1, fired_web = 1 WHERE id = ?1",
+            "android" => "UPDATE fake_notifications SET fired_android = 1 WHERE id = ?1",
+            _ => "UPDATE fake_notifications SET fired_desktop = 1, fired_web = 1, fired_android = 1 WHERE id = ?1",
         };
         let q = self.sql(sql);
         sqlx::query(&q).bind(id).execute(&self.pool).await?;
         Ok(())
+    }
+
+    pub async fn revoke_session_hash(&self, sid_hash: &str, expires_at: i64, now_unix: i64) -> Result<()> {
+        let prune = self.sql("DELETE FROM revoked_sessions WHERE expires_at <= ?1");
+        let _ = sqlx::query(&prune).bind(now_unix).execute(&self.pool).await;
+        let q = self.sql(
+            "INSERT INTO revoked_sessions (sid_hash, expires_at) VALUES (?1, ?2) ON CONFLICT(sid_hash) DO UPDATE SET expires_at = excluded.expires_at",
+        );
+        sqlx::query(&q)
+            .bind(sid_hash)
+            .bind(expires_at)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn load_revoked_session_hashes(&self, now_unix: i64) -> Result<Vec<String>> {
+        let prune = self.sql("DELETE FROM revoked_sessions WHERE expires_at <= ?1");
+        let _ = sqlx::query(&prune).bind(now_unix).execute(&self.pool).await;
+        let q = self.sql("SELECT sid_hash FROM revoked_sessions WHERE expires_at > ?1 LIMIT 4096");
+        let rows = sqlx::query(&q).bind(now_unix).fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().map(|r| r.get::<String, _>("sid_hash")).collect())
     }
 
     pub async fn delete_fake_notification(&self, id: i64) -> Result<()> {
@@ -1908,6 +1980,7 @@ pub struct FakeNotification {
     pub trigger_at_unix: i64,
     pub fired_desktop: bool,
     pub fired_web: bool,
+    pub fired_android: bool,
     pub created_at: i64,
 }
 
@@ -2034,6 +2107,7 @@ mod tests {
             "fake_notifications",
             "kv_store",
             "message_media",
+            "revoked_sessions",
             "scheduled_online_tasks",
             "tg_accounts",
             "tracked_users",
@@ -2448,7 +2522,7 @@ mod tests {
         assert!(db.try_claim_auto_reply(one_shot_id, true, 1000).await.unwrap());
         assert!(!db.try_claim_auto_reply(one_shot_id, true, 1001).await.unwrap());
 
-        db.release_auto_reply_claim(one_shot_id, true, 0).await.unwrap();
+        db.release_auto_reply_claim(one_shot_id, true, 0, 1000).await.unwrap();
         assert!(db.try_claim_auto_reply(one_shot_id, true, 1002).await.unwrap());
 
         let repeat_id = db

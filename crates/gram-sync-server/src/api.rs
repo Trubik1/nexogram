@@ -173,13 +173,20 @@ impl RateLimiter {
         let Ok(mut map) = self.entries.lock() else {
             return false;
         };
+        let now = Instant::now();
+        if map.len() >= 4096 {
+            map.retain(|_, v| v.blocked_until.is_some_and(|u| u > now));
+            if map.len() >= 4096 {
+                map.clear();
+            }
+        }
         let entry = map.entry(ip.to_string()).or_insert(FailEntry {
             failures: 0,
             blocked_until: None,
         });
         entry.failures += 1;
         if entry.failures >= 5 {
-            entry.blocked_until = Some(Instant::now() + Duration::from_secs(15 * 60));
+            entry.blocked_until = Some(now + Duration::from_secs(15 * 60));
             return true;
         }
         false
@@ -271,11 +278,20 @@ impl AppState {
         sid
     }
 
+    fn hash_session_id(sid: &str) -> String {
+        use sha2::Digest;
+        let mut hasher = Sha256::new();
+        hasher.update(sid.as_bytes());
+        hex_encode(&hasher.finalize())
+    }
+
     fn has_session(&self, sid: &str) -> bool {
+        let sid_hash = Self::hash_session_id(sid);
         if let Ok(revoked) = self.revoked_sessions.lock() {
-            if revoked
-                .iter()
-                .any(|r| bool::from(r.as_bytes().ct_eq(sid.as_bytes())))
+            if revoked.contains(&sid_hash)
+                || revoked
+                    .iter()
+                    .any(|r| bool::from(r.as_bytes().ct_eq(sid.as_bytes())))
             {
                 return false;
             }
@@ -294,11 +310,11 @@ impl AppState {
         if let Ok(mut s) = self.sessions.lock() {
             s.remove(sid);
         }
+        let sid_hash = Self::hash_session_id(sid);
         if let Ok(mut revoked) = self.revoked_sessions.lock() {
-            if revoked.len() > 4096 {
-                revoked.clear();
+            if revoked.len() < 8192 {
+                revoked.insert(sid_hash);
             }
-            revoked.insert(sid.to_string());
         }
     }
 }
@@ -439,8 +455,10 @@ pub fn build_router(state: AppState) -> Router {
 
 fn extract_client_ip(headers: &HeaderMap) -> String {
     if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
-            return first.to_string();
+        // Behind reverse proxies that append the connecting client IP, take the rightmost non-empty entry
+        // so clients cannot spoof the leftmost value to bypass rate limiting.
+        if let Some(last) = xff.split(',').rev().map(str::trim).find(|s| !s.is_empty()) {
+            return last.to_string();
         }
     }
     if let Some(real) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
@@ -467,7 +485,9 @@ async fn security_middleware(
     }
 
     let mut resp = next.run(req).await;
-    if path == "/api/v1/sync" || path.starts_with("/api/v1/media/") || path.starts_with("/api/v1/backup") {
+    if path.starts_with("/api/v1/")
+        && !path.starts_with("/api/v1/app/")
+    {
         resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     }
     if is_login
@@ -506,7 +526,7 @@ fn attach_security_headers(resp: &mut Response) {
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' wss://nexogram.onrender.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
         ),
     );
 }
@@ -615,12 +635,36 @@ async fn logout_handler(
     headers: HeaderMap,
 ) -> Response {
     if let Some(sid) = extract_cookie(&headers, "nexogram_session") {
-        state.remove_session(sid);
+        let now = chrono::Utc::now().timestamp();
+        let valid_signed = verify_session_cookie(&state.auth_token, sid, now);
+        let in_mem = state.sessions.lock().is_ok_and(|s| s.contains(sid));
+        if valid_signed || in_mem {
+            state.remove_session(sid);
+            if valid_signed {
+                let exp = sid
+                    .split('.')
+                    .nth(1)
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(now + SESSION_TTL_SECS);
+                let sid_hash = AppState::hash_session_id(sid);
+                let _ = state.db.revoke_session_hash(&sid_hash, exp, now).await;
+            }
+        }
     }
+    let is_https = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("https"))
+        .unwrap_or(false);
+    let cookie = if is_https {
+        "nexogram_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure"
+    } else {
+        "nexogram_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
+    };
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
     resp.headers_mut().insert(
         header::SET_COOKIE,
-        HeaderValue::from_static("nexogram_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
+        HeaderValue::from_static(cookie),
     );
     resp
 }
@@ -759,7 +803,7 @@ async fn delete_account_handler(
         .delete_account(id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    state.reload_notify.notify_waiters();
+    state.reload_notify.notify_one();
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -840,15 +884,27 @@ async fn media_handler(
     }
     let media = match scope.owner_user_id {
         Some(id) if id > 0 => state.db.archived_media(id, chat_id, message_id).await,
+        Some(0) | None => state.db.get_message_media(chat_id, message_id).await,
         Some(_) => return Err(StatusCode::BAD_REQUEST),
-        None => state.db.get_message_media(chat_id, message_id).await,
     };
     let Some((mime, bytes)) = media.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)? else {
         return Err(StatusCode::NOT_FOUND);
     };
+    let safe_mime = match mime.as_str() {
+        "image/jpeg" | "image/png" | "image/webp" | "image/gif"
+        | "audio/ogg" | "audio/opus" | "audio/mpeg" | "audio/mp4" | "audio/wav" | "audio/flac"
+        | "video/mp4" | "video/webm" | "video/quicktime" => mime.as_str(),
+        _ => "application/octet-stream",
+    };
     let mut resp = Response::new(Body::from(bytes));
-    let ct = HeaderValue::from_str(&mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let ct = HeaderValue::from_str(safe_mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+    if safe_mime == "application/octet-stream" {
+        resp.headers_mut().insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        );
+    }
     if let Some(owner) = scope.owner_user_id {
         let header = HeaderValue::from_str(&owner.to_string()).map_err(|_| StatusCode::BAD_REQUEST)?;
         resp.headers_mut().insert("x-nexogram-owner", header);
@@ -1059,6 +1115,9 @@ fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
                 || is_cgnat
         }
         std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(std::net::IpAddr::V4(v4));
+            }
             let seg0 = v6.segments()[0];
             let is_ula = (seg0 & 0xfe00) == 0xfc00;
             let is_link_local = (seg0 & 0xffc0) == 0xfe80;
@@ -1126,8 +1185,11 @@ async fn ai_proxy_handler(
     let (url, model, is_gemini) = match prov.as_str() {
         "gemini" => {
             let m = if custom_model.is_empty() { "gemini-2.5-flash" } else { custom_model };
+            if !m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.') {
+                return Ok(Json(serde_json::json!({ "ok": false, "error": "Некорректное имя модели Gemini" })));
+            }
             (
-                format!("https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={key}"),
+                format!("https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"),
                 m.to_string(),
                 true,
             )
@@ -1180,6 +1242,7 @@ async fn ai_proxy_handler(
 
     let mut builder = client.post(&url).header("Content-Type", "application/json");
     let body = if is_gemini {
+        builder = builder.header("x-goog-api-key", key);
         let contents: Vec<serde_json::Value> = req
             .messages
             .iter()
@@ -1211,7 +1274,14 @@ async fn ai_proxy_handler(
 
     let resp = match builder.json(&body).send().await {
         Ok(r) => r,
-        Err(e) => return Ok(Json(serde_json::json!({ "ok": false, "error": e.to_string() }))),
+        Err(e) => {
+            let msg = if e.is_timeout() {
+                "Таймаут запроса к AI-провайдеру"
+            } else {
+                "Ошибка сети при обращении к AI-провайдеру"
+            };
+            return Ok(Json(serde_json::json!({ "ok": false, "error": msg })));
+        }
     };
     let status = resp.status();
     let val: serde_json::Value = match resp.json().await {
@@ -1352,12 +1422,21 @@ async fn create_fake_notification_handler(
     if body.sender_name.trim().is_empty() || body.text.trim().is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let avatar = body.avatar_base64.trim();
+    if !avatar.is_empty()
+        && !(avatar.starts_with("data:image/png;base64,")
+            || avatar.starts_with("data:image/jpeg;base64,")
+            || avatar.starts_with("data:image/webp;base64,")
+            || avatar.starts_with("data:image/gif;base64,"))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let id = state
         .db
         .add_fake_notification(
             body.sender_name.trim(),
             body.text.trim(),
-            body.avatar_base64.trim(),
+            avatar,
             body.trigger_at_unix,
         )
         .await
@@ -1749,11 +1828,17 @@ async fn ws_status_handler(
     check_ws_origin(&headers)?;
     Ok(ws.on_upgrade(move |mut socket: WebSocket| async move {
         let mut rx = state.status_tx.subscribe();
-        while let Ok(event) = rx.recv().await {
-            if let Ok(json) = serde_json::to_string(&event) {
-                if socket.send(Message::Text(json)).await.is_err() {
-                    break;
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    if let Ok(json) = serde_json::to_string(&event) {
+                        if socket.send(Message::Text(json)).await.is_err() {
+                            break;
+                        }
+                    }
                 }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
             }
         }
     }))
@@ -1773,12 +1858,18 @@ async fn ws_handler(
 
 async fn handle_ws_client(mut socket: WebSocket, state: AppState) {
     let mut rx = state.tx.subscribe();
-    while let Ok(event) = rx.recv().await {
-        let Ok(payload) = serde_json::to_string(&event) else {
-            continue;
-        };
-        if socket.send(Message::Text(payload)).await.is_err() {
-            break;
+    loop {
+        match rx.recv().await {
+            Ok(event) => {
+                let Ok(payload) = serde_json::to_string(&event) else {
+                    continue;
+                };
+                if socket.send(Message::Text(payload)).await.is_err() {
+                    break;
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(_) => break,
         }
     }
 }
@@ -2146,7 +2237,7 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
         <button class="chip" data-online-min="60">1 час</button>
         <button class="chip" data-online-min="180">3 часа</button>
         <button class="chip" data-online-min="300">5 часов</button>
-        <div id="btnAlwaysOnline" class="switch-wrap">
+        <div id="btnAlwaysOnline" class="toggle-wrap">
           <div id="alwaysOnSwitch" class="switch"></div>
           <span id="alwaysOnLabel">Онлайн 24/7: Выкл</span>
         </div>
@@ -2670,17 +2761,29 @@ async function restoreBackup(ev) {
   }
 }
 
+let wsReconnectDelay = 1000;
 function connectWs() {
-  if (ws) ws.close();
+  if (ws) { ws.onclose = null; ws.close(); }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   ws = new WebSocket(`${proto}//${location.host}/ws/v1/stream`);
-  ws.onopen = () => document.getElementById('wsPill').textContent = 'WS: Live';
-  ws.onclose = () => document.getElementById('wsPill').textContent = 'WS: Closed';
+  ws.onopen = () => {
+    wsReconnectDelay = 1000;
+    document.getElementById('wsPill').textContent = 'WS: Live';
+  };
+  ws.onclose = () => {
+    document.getElementById('wsPill').textContent = 'WS: Reconnecting…';
+    if (!document.getElementById('appView').classList.contains('hidden')) {
+      setTimeout(connectWs, wsReconnectDelay);
+      wsReconnectDelay = Math.min(wsReconnectDelay * 2, 30000);
+    }
+  };
   ws.onmessage = (m) => {
-    const ev = JSON.parse(m.data);
-    events.push(ev);
-    loadAllData();
-    refreshHealth();
+    try {
+      const ev = JSON.parse(m.data);
+      events.push(ev);
+      loadAllData();
+      refreshHealth();
+    } catch {}
   };
 }
 
@@ -2814,9 +2917,10 @@ async function loadSchedule() {
     refreshAlwaysOnline()
   ]);
   if (!sr.ok) return;
-  const tasks = await sr.json();
+  const sd = await sr.json();
+  const tasks = Array.isArray(sd) ? sd : (sd.tasks || []);
   const body = document.getElementById('scheduleBody');
-  body.innerHTML = (tasks || []).map(t => `<div class="mini-card"><b>${esc(t.label || 'Онлайн')}</b> · ${t.duration_sec} сек<div style="font-size:12px;color:var(--muted)">${new Date(t.execute_at_unix * 1000).toLocaleString()} · ${esc(t.status)}</div></div>`).join('') || '<div style="color:var(--muted)">Нет запланированных задач</div>';
+  body.innerHTML = tasks.map(t => `<div class="mini-card"><b>${esc(t.label || 'Онлайн')}</b> · ${t.duration_sec} сек<div style="font-size:12px;color:var(--muted)">${new Date(t.execute_at_unix * 1000).toLocaleString()} · ${esc(t.status)}</div></div>`).join('') || '<div style="color:var(--muted)">Нет запланированных задач</div>';
 }
 
 async function setAlwaysOnline(enabled, minutes = 0) {
@@ -2881,9 +2985,10 @@ async function loadFakeNotifications() {
   if (!r.ok) return;
   const d = await r.json();
   const body = document.getElementById('notifyBody');
+  const safeAvatar = (v) => typeof v === 'string' && /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(v) ? esc(v) : '';
   body.innerHTML = (d.items || []).map(n => `
     <div class="mini-card" style="display:flex;gap:12px;align-items:center">
-      ${n.avatar_base64 ? `<img src="${n.avatar_base64}" style="width:44px;height:44px;border-radius:50%;object-fit:cover">` : `<div class="avatar">${esc((n.sender_name || '?')[0])}</div>`}
+      ${safeAvatar(n.avatar_base64) ? `<img src="${safeAvatar(n.avatar_base64)}" style="width:44px;height:44px;border-radius:50%;object-fit:cover">` : `<div class="avatar">${esc((n.sender_name || '?')[0])}</div>`}
       <div style="flex:1;min-width:0">
         <b>${esc(n.sender_name)}</b>
         <div style="font-size:13px;margin:2px 0">${esc(n.text)}</div>
@@ -3027,9 +3132,9 @@ async function deleteAccount(id) {
 }
 
 checkAuthAndBoot();
-refreshAlwaysOnline();
-setInterval(refreshHealth, 15000);
-setInterval(pollFakeNotifications, 5000);
+const isAppVisible = () => !document.getElementById('appView').classList.contains('hidden');
+setInterval(() => { if (isAppVisible()) refreshHealth(); }, 15000);
+setInterval(() => { if (isAppVisible()) pollFakeNotifications(); }, 5000);
 
 document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('loginForm').addEventListener('submit', doLogin);
@@ -3067,7 +3172,7 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('btnTopOnline').addEventListener('click', toggleAlwaysOnline);
   document.getElementById('btnCreateAutoReply').addEventListener('click', createAutoReply);
   document.getElementById('btnRefreshAutoReply').addEventListener('click', loadAutoReplies);
-  setInterval(refreshAlwaysOnline, 15000);
+  setInterval(() => { if (isAppVisible()) refreshAlwaysOnline(); }, 15000);
 
   const lbEl = document.getElementById('lightbox');
   const lbImg = document.getElementById('lightboxImg');
@@ -3176,9 +3281,6 @@ async fn app_version_handler(State(state): State<AppState>) -> impl IntoResponse
         }
     }
     if let Some(fallback) = resolve_fallback_app_release().await {
-        if let Ok(raw) = serde_json::to_string(&fallback) {
-            let _ = state.db.set_kv("app_latest_release", &raw).await;
-        }
         return (StatusCode::OK, Json(fallback)).into_response();
     }
     (
@@ -3260,10 +3362,9 @@ async fn resolve_fallback_app_release() -> Option<AppReleaseInfo> {
     let now = chrono::Utc::now().timestamp();
     {
         let guard = cache.lock().await;
-        if guard.0 > 0 && (now - guard.0) < 300 {
-            if let Some(ref info) = guard.1 {
-                return Some(info.clone());
-            }
+        let ttl = if guard.1.is_some() { 300 } else { 60 };
+        if guard.0 > 0 && (now - guard.0) < ttl {
+            return guard.1.clone();
         }
     }
     let repo = std::env::var("APP_GITHUB_REPO")
@@ -3319,7 +3420,12 @@ async fn app_upload_handler(
         return (StatusCode::BAD_REQUEST, "empty apk").into_response();
     }
     let path = std::env::temp_dir().join("nexogram-latest.apk");
-    if let Err(err) = tokio::fs::write(&path, &body).await {
+    let tmp_path = std::env::temp_dir().join("nexogram-latest.apk.tmp");
+    if let Err(err) = tokio::fs::write(&tmp_path, &body).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+    }
+    if let Err(err) = tokio::fs::rename(&tmp_path, &path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
         return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
     }
     (
@@ -3390,31 +3496,18 @@ async fn app_download_handler(
         );
         resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
 
-        if let Some(raw_range) = range_hdr {
+        let (start, mut remaining, status) = if let Some(raw_range) = range_hdr {
             if let Some(range_res) = parse_byte_range(raw_range, total_len) {
                 match range_res {
                     Ok((start, end)) => {
                         let slice_len = end - start + 1;
-                        if let Ok(mut file) = tokio::fs::File::open(&path).await {
-                            use tokio::io::{AsyncReadExt, AsyncSeekExt};
-                            if file.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
-                                let mut buf = vec![0u8; slice_len as usize];
-                                if file.read_exact(&mut buf).await.is_ok() {
-                                    if let Ok(cr) = HeaderValue::from_str(&format!(
-                                        "bytes {start}-{end}/{total_len}"
-                                    )) {
-                                        resp_headers.insert(header::CONTENT_RANGE, cr);
-                                    }
-                                    if let Ok(cl) = HeaderValue::from_str(&slice_len.to_string()) {
-                                        resp_headers.insert(header::CONTENT_LENGTH, cl);
-                                    }
-                                    return (StatusCode::PARTIAL_CONTENT, resp_headers, buf)
-                                        .into_response();
-                                }
-                            }
+                        if let Ok(cr) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
+                            resp_headers.insert(header::CONTENT_RANGE, cr);
                         }
-                        return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read APK slice")
-                            .into_response();
+                        if let Ok(cl) = HeaderValue::from_str(&slice_len.to_string()) {
+                            resp_headers.insert(header::CONTENT_LENGTH, cl);
+                        }
+                        (start, slice_len, StatusCode::PARTIAL_CONTENT)
                     }
                     Err(()) => {
                         if let Ok(cr) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
@@ -3423,15 +3516,47 @@ async fn app_download_handler(
                         return (StatusCode::RANGE_NOT_SATISFIABLE, resp_headers).into_response();
                     }
                 }
+            } else {
+                if let Ok(cl) = HeaderValue::from_str(&total_len.to_string()) {
+                    resp_headers.insert(header::CONTENT_LENGTH, cl);
+                }
+                (0, total_len, StatusCode::OK)
             }
-        }
-
-        if let Ok(bytes) = tokio::fs::read(&path).await {
-            if let Ok(cl) = HeaderValue::from_str(&bytes.len().to_string()) {
+        } else {
+            if let Ok(cl) = HeaderValue::from_str(&total_len.to_string()) {
                 resp_headers.insert(header::CONTENT_LENGTH, cl);
             }
-            return (StatusCode::OK, resp_headers, bytes).into_response();
+            (0, total_len, StatusCode::OK)
+        };
+
+        if let Ok(mut file) = tokio::fs::File::open(&path).await {
+            use tokio::io::{AsyncReadExt, AsyncSeekExt};
+            if file.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
+                let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    while remaining > 0 {
+                        let to_read = (remaining as usize).min(buf.len());
+                        match file.read(&mut buf[..to_read]).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                remaining -= n as u64;
+                                if tx.send(Ok(buf[..n].to_vec())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(Err(e)).await;
+                                break;
+                            }
+                        }
+                    }
+                });
+                let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+                return (status, resp_headers, Body::from_stream(stream)).into_response();
+            }
         }
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read APK").into_response();
     }
     if let Ok(Some(raw)) = state.db.get_kv("app_latest_release").await {
         if let Ok(info) = serde_json::from_str::<AppReleaseInfo>(&raw) {
@@ -4496,10 +4621,10 @@ mod api_helper_tests {
             "x-forwarded-for",
             HeaderValue::from_static("203.0.113.7, 10.0.0.9"),
         );
-        assert_eq!(extract_client_ip(&map), "203.0.113.7");
-
-        map.insert("x-forwarded-for", HeaderValue::from_static(" , 10.0.0.9"));
         assert_eq!(extract_client_ip(&map), "10.0.0.9");
+
+        map.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7, "));
+        assert_eq!(extract_client_ip(&map), "203.0.113.7");
 
         map.remove("x-real-ip");
         map.insert("x-forwarded-for", HeaderValue::from_static(", ,"));

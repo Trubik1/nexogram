@@ -62,8 +62,12 @@ async fn main() -> Result<()> {
     if let Some(base_url) = cfg.keep_alive_url.clone() {
         tokio::spawn(async move {
             let health_url = format!("{}/health", base_url.trim_end_matches('/'));
-            let http = reqwest::Client::new();
+            let http = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .build()
+                .unwrap_or_default();
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(14 * 60));
+            interval.tick().await; // skip immediate tick before server binds
             loop {
                 interval.tick().await;
                 match http.get(&health_url).send().await {
@@ -75,7 +79,7 @@ async fn main() -> Result<()> {
     }
 
     let state = AppState::new(
-        db,
+        db.clone(),
         cfg.sync_auth_token.clone(),
         tg_connected,
         tx,
@@ -83,11 +87,37 @@ async fn main() -> Result<()> {
     )
     .with_tg_account(tg_account)
     .with_multi_account(cfg.clone(), reload_notify, web_logins);
+    if let Ok(revoked) = db.load_revoked_session_hashes(chrono::Utc::now().timestamp()).await {
+        if let Ok(mut guard) = state.revoked_sessions.lock() {
+            for h in revoked {
+                guard.insert(h);
+            }
+        }
+    }
 
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(&cfg.bind_addr).await?;
     info!(bind_addr = %cfg.bind_addr, "gram-sync-server listening");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let ctrl_c = async {
+                let _ = tokio::signal::ctrl_c().await;
+            };
+            #[cfg(unix)]
+            let terminate = async {
+                if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    sig.recv().await;
+                }
+            };
+            #[cfg(not(unix))]
+            let terminate = std::future::pending::<()>();
+            tokio::select! {
+                _ = ctrl_c => {},
+                _ = terminate => {},
+            }
+            info!("Shutdown signal received, stopping server gracefully");
+        })
+        .await?;
 
     Ok(())
 }
