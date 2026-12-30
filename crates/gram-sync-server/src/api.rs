@@ -3417,18 +3417,79 @@ async fn app_publish_handler(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct AppUploadQuery {
+    offset: Option<u64>,
+    #[serde(default)]
+    finish: bool,
+}
+
 async fn app_upload_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<AppUploadQuery>,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
     if !is_authorized(&headers, &state) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if body.is_empty() {
+    if body.is_empty() && !query.finish {
         return (StatusCode::BAD_REQUEST, "empty apk").into_response();
     }
     let path = std::env::temp_dir().join("nexogram-latest.apk");
+    if let Some(offset) = query.offset {
+        use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+        let part_path = std::env::temp_dir().join("nexogram-latest.apk.part");
+        let open_res = if offset == 0 {
+            tokio::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&part_path)
+                .await
+        } else {
+            tokio::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .open(&part_path)
+                .await
+        };
+        let mut file = match open_res {
+            Ok(f) => f,
+            Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        };
+        if let Err(err) = file.seek(std::io::SeekFrom::Start(offset)).await {
+            return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+        }
+        if !body.is_empty() {
+            if let Err(err) = file.write_all(&body).await {
+                return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+            }
+        }
+        if let Err(err) = file.flush().await {
+            return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+        }
+        drop(file);
+        let size = tokio::fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0);
+        if query.finish {
+            if size == 0 {
+                return (StatusCode::BAD_REQUEST, "empty apk").into_response();
+            }
+            if let Err(err) = tokio::fs::rename(&part_path, &path).await {
+                return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+            }
+        }
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "size": size,
+                "finished": query.finish,
+                "downloadUrl": "/api/v1/app/download"
+            })),
+        )
+            .into_response();
+    }
     let tmp_path = std::env::temp_dir().join("nexogram-latest.apk.tmp");
     if let Err(err) = tokio::fs::write(&tmp_path, &body).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
